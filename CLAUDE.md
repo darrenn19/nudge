@@ -41,7 +41,7 @@ The app never asks the user which path to use.
 
 ## Discovery & pairing
 - mDNS discovery + UDP broadcast fallback.
-- Pair once via QR code (exchanges certificates). Paired devices auto-accept with no prompt.
+- Pair once via QR code, or by typing the six digits shown beside it on the other device (SPAKE2, then the showing device asks "Pair with <name>?"; `core/src/pairing.rs`). Paired devices auto-accept with no prompt.
 - The home screen shows paired devices only (and open browser pages). Unpaired Nudge devices on the network are listed on the Pair screen ("Nearby", tap to pair without a code), never as bubbles: otherwise every device anyone pairs on the same Wi-Fi shows up.
 - A paired device's menu: **Disconnect** (hidden and ignored for now, still paired; reconnect from the Pair screen, no code) | **Unpair** (forgotten). A disconnected device is treated as a stranger by the core (`Node::set_connected`, `disconnected.txt`).
 
@@ -238,10 +238,18 @@ CURRENT FIXES
 - Enter in search bars cleared the text (2026-10-30): the chat-box fallback pressed a labelled "Clear" button. Now that fallback only takes unlabelled buttons, and a Search/Go keyboard action or a field named like a search/address bar runs its keyboard action first.
 - Whole-screen changes "loading in" slowly (fix 2026-10-30, needs trying): CBR + intra-refresh gave such a frame only an ordinary frame's bytes, so it came out blocky and sharpened over ~0.5 s. Now a quantizer cap (`QP_MAX` 38, `KEY_VIDEO_QP_I/P_MAX`, Android 12+) sends it sharp as a bigger frame. If the encoder ignores the cap, nothing changes: check on the S24.
 
-TODO LIST
-- Open file from notification (no need to open app)
-- Drop and drag custom click buttons
+- "Play phone audio on this PC" with headphones (fix 2026-10-31, needs trying): the same Bluetooth earbuds (soundcore Liberty 5 Pro, multipoint) were on both. Muting the phone set the earbuds' own volume to 0 (Bluetooth absolute volume), and the phone kept them busy with a silent stream, so the PC's sound never reached them. Now, while the phone plays to headphones (Bluetooth or wired), the sound stays on the phone: no capture, no muting, and it tells the PC (`Input::AudioStays`, kind 14), whose "..." menu shows "Playing on the phone's <name>". Headphones coming or going mid-session switch it over (`PhoneSound.kt`); the speaker's volume goes back once the speaker plays again. Logcat: "mirror audio: stays on the ...".
 
+TODO LIST
+- Code pairing instead of long url
+- Better pairing UI
+- "Security" screen hiding fix + notification swipes
+- Mouse tracking (closing open apps, scrolling outside non exapnded window, etc)
+- Drop and drag custom click buttons
+- Open file from notification (no need to open app)
+- Controlled and better notifications
+- Smoother transitions between window resizing and portrait/landscape
+- Audio switching with headphones connected
 POSSIBLE IDEAS
 
 - Extended display (like PCs)

@@ -13,12 +13,13 @@ import 'style.dart';
 /// How long a code lasts; matches the core's `CODE_LIFETIME`.
 const _codeLifetime = Duration(minutes: 5);
 
-enum _Mode { show, scan, paste }
+enum _Mode { show, enter, scan }
 
 /// Pairs this device with another. Pops with the new [DeviceInfo] on success.
 ///
-/// Opens showing this device's code; the other side can scan it, or this
-/// side can switch to scanning theirs.
+/// Opens showing this device's code: six digits to type in on the other
+/// device (this side's user then confirms), and a QR code for a phone to
+/// scan. Or this side types in, or scans, the other's.
 class PairScreen extends StatefulWidget {
   const PairScreen({super.key, required this.controller, required this.pairNearby});
 
@@ -62,7 +63,7 @@ class _PairScreenState extends State<PairScreen> {
     Navigator.of(context).pop(device);
   }
 
-  /// Pair using a code read by the camera or pasted in.
+  /// Pair using a code read by the camera or typed in.
   Future<void> _useCode(String code) async {
     if (_busy) return;
     setState(() {
@@ -86,6 +87,15 @@ class _PairScreenState extends State<PairScreen> {
     if (error.contains('not a valid pairing code')) {
       return "That isn't a Nudge pairing code.";
     }
+    if (error.contains('no device nearby is showing that code')) {
+      return 'No device nearby is showing that code. Check both are on the same Wi-Fi.';
+    }
+    if (error.contains("code isn't right")) {
+      return "That code isn't right. Check the 6 digits on the other device.";
+    }
+    if (error.contains('declined to pair')) {
+      return 'The other device said no.';
+    }
     if (error.contains("didn't accept") || error.contains('rejected')) {
       return 'That code has expired or was already used. Show a new one on the other device.';
     }
@@ -97,7 +107,7 @@ class _PairScreenState extends State<PairScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final modes = <_Mode>[_Mode.show, if (isPhone) _Mode.scan else _Mode.paste];
+    final modes = <_Mode>[_Mode.show, _Mode.enter, if (isPhone) _Mode.scan];
     return NudgePage(
       title: 'Pair',
       child: Center(
@@ -127,8 +137,8 @@ class _PairScreenState extends State<PairScreen> {
                         padding: const EdgeInsets.symmetric(vertical: 8),
                         child: Text(switch (m) {
                           _Mode.show => 'My code',
+                          _Mode.enter => 'Enter code',
                           _Mode.scan => 'Scan',
-                          _Mode.paste => 'Enter code',
                         }, style: const TextStyle(color: Palette.text, fontSize: 14)),
                       ),
                   },
@@ -168,9 +178,9 @@ class _PairScreenState extends State<PairScreen> {
                 child: KeyedSubtree(
                   key: ValueKey(_mode),
                   child: switch (_mode) {
-                    _Mode.show => _ShowCode(app: widget.controller.app),
+                    _Mode.show => _ShowCode(controller: widget.controller),
+                    _Mode.enter => _EnterCode(busy: _busy, onCode: _useCode),
                     _Mode.scan => _ScanCode(busy: _busy, onCode: _useCode),
-                    _Mode.paste => _PasteCode(busy: _busy, onCode: _useCode),
                   },
                 ),
               ),
@@ -285,21 +295,23 @@ class _DeviceRow extends StatelessWidget {
   }
 }
 
-/// This device's code as a QR, with a countdown. Makes a new code when the
-/// old one expires.
+/// This device's code: six digits to type in on the other device, and a QR
+/// for a phone to scan, with a countdown. Makes a new code when the old one
+/// expires, is used up (wrong tries, or its user said no), or was used.
 class _ShowCode extends StatefulWidget {
-  const _ShowCode({required this.app});
+  const _ShowCode({required this.controller});
 
-  final NudgeApp app;
+  final NudgeController controller;
 
   @override
   State<_ShowCode> createState() => _ShowCodeState();
 }
 
 class _ShowCodeState extends State<_ShowCode> {
-  late String _code;
+  late ShownCode _code;
   late DateTime _expires;
   Timer? _tick;
+  late final StreamSubscription<AppEvent> _closed;
 
   /// Seconds left, for the countdown alone; the QR doesn't rebuild with it.
   final _left = ValueNotifier<int>(_codeLifetime.inSeconds);
@@ -312,10 +324,13 @@ class _ShowCodeState extends State<_ShowCode> {
       if (DateTime.now().isAfter(_expires)) setState(_newCode);
       _left.value = _expires.difference(DateTime.now()).inSeconds;
     });
+    _closed = widget.controller.pairingEvents.listen((event) {
+      if (event is AppEvent_PairingClosed && mounted) setState(_newCode);
+    });
   }
 
   void _newCode() {
-    _code = widget.app.startPairing();
+    _code = widget.controller.app.startPairing();
     _expires = DateTime.now().add(_codeLifetime);
     _left.value = _codeLifetime.inSeconds;
   }
@@ -323,36 +338,51 @@ class _ShowCodeState extends State<_ShowCode> {
   @override
   void dispose() {
     _tick?.cancel();
+    _closed.cancel();
     _left.dispose();
     // Not showing the code any more, so stop accepting it.
-    widget.app.cancelPairing();
+    widget.controller.app.cancelPairing();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final other = isPhone ? 'other device' : 'phone';
+    final digits = '${_code.digits.substring(0, 3)} ${_code.digits.substring(3)}';
     return Column(
       children: [
-        QrCard(child: CodeQr(data: _code)),
-        const SizedBox(height: 28),
-        Text('Scan with your $other', style: Fonts.title, textAlign: TextAlign.center),
-        const SizedBox(height: 6),
+        const Text('Enter this code on your other device', style: Fonts.body, textAlign: TextAlign.center),
+        const SizedBox(height: 14),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 14),
+          decoration: BoxDecoration(
+            color: Palette.glass,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: Palette.glassBorder),
+          ),
+          child: SelectableText(
+            digits,
+            style: const TextStyle(
+              color: Palette.text,
+              fontSize: 44,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 6,
+              fontFeatures: [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
         ValueListenableBuilder<int>(
           valueListenable: _left,
           builder: (context, left, _) => Text(
-            'Works once · ${left ~/ 60}:${(left % 60).toString().padLeft(2, '0')}',
+            "Works once · you'll be asked to confirm · ${left ~/ 60}:${(left % 60).toString().padLeft(2, '0')}",
             style: Fonts.small,
+            textAlign: TextAlign.center,
           ),
         ),
-        const SizedBox(height: 16),
-        CupertinoButton(
-          onPressed: () async {
-            await Clipboard.setData(ClipboardData(text: _code));
-            if (context.mounted) showToast(context, 'Code copied');
-          },
-          child: const Text('Copy as text', style: TextStyle(color: Palette.accent, fontSize: 15)),
-        ),
+        const SizedBox(height: 32),
+        const Text('Or scan it with a phone', style: Fonts.small),
+        const SizedBox(height: 14),
+        SizedBox(width: 220, child: QrCard(child: CodeQr(data: _code.qr))),
       ],
     );
   }
@@ -476,23 +506,51 @@ class _ScanCodeState extends State<_ScanCode> {
   }
 }
 
-class _PasteCode extends StatefulWidget {
-  const _PasteCode({required this.busy, required this.onCode});
+/// The six digits shown on the other device. Pairs as soon as all six are
+/// in; the other device's user confirms.
+class _EnterCode extends StatefulWidget {
+  const _EnterCode({required this.busy, required this.onCode});
 
   final bool busy;
   final ValueChanged<String> onCode;
 
   @override
-  State<_PasteCode> createState() => _PasteCodeState();
+  State<_EnterCode> createState() => _EnterCodeState();
 }
 
-class _PasteCodeState extends State<_PasteCode> {
+class _EnterCodeState extends State<_EnterCode> {
   final _text = TextEditingController();
+  final _focus = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    // After the switch animation, so the keyboard doesn't jump in mid-way.
+    Future<void>.delayed(const Duration(milliseconds: 250), () {
+      if (mounted) _focus.requestFocus();
+    });
+  }
+
+  @override
+  void didUpdateWidget(_EnterCode old) {
+    super.didUpdateWidget(old);
+    // It didn't work: clear it for another go.
+    if (old.busy && !widget.busy) {
+      _text.clear();
+      _focus.requestFocus();
+    }
+  }
 
   @override
   void dispose() {
     _text.dispose();
+    _focus.dispose();
     super.dispose();
+  }
+
+  void _changed(String text) {
+    final digits = text.replaceAll(RegExp(r'[^0-9]'), '');
+    if (digits.length == 6 && !widget.busy) widget.onCode(digits);
   }
 
   @override
@@ -500,7 +558,7 @@ class _PasteCodeState extends State<_PasteCode> {
     return Column(
       children: [
         const Text(
-          'On the other device, open My code and tap Copy as text. Paste it here.',
+          'On the other device, open Pair. Type in the 6 digits it shows.',
           textAlign: TextAlign.center,
           style: Fonts.body,
         ),
@@ -509,25 +567,43 @@ class _PasteCodeState extends State<_PasteCode> {
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
           child: TextField(
             controller: _text,
-            minLines: 3,
-            maxLines: 5,
+            focusNode: _focus,
             enabled: !widget.busy,
-            style: const TextStyle(color: Palette.text, fontSize: 14),
+            autofocus: false,
+            keyboardType: TextInputType.number,
+            textAlign: TextAlign.center,
+            maxLength: 6,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            style: const TextStyle(
+              color: Palette.text,
+              fontSize: 40,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 10,
+              fontFeatures: [FontFeature.tabularFigures()],
+            ),
             cursorColor: Palette.accent,
             decoration: const InputDecoration(
               border: InputBorder.none,
-              hintText: 'nudge:pair?…',
+              counterText: '',
+              hintText: '000000',
               hintStyle: TextStyle(color: Palette.faint),
             ),
-            onSubmitted: widget.onCode,
+            onChanged: _changed,
+            onSubmitted: _changed,
           ),
         ),
         const SizedBox(height: 20),
-        PillButton(
-          label: widget.busy ? 'Pairing…' : 'Pair',
-          filled: true,
-          onTap: widget.busy ? null : () => widget.onCode(_text.text),
-        ),
+        if (widget.busy)
+          const Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              CupertinoActivityIndicator(color: Palette.text),
+              SizedBox(width: 10),
+              Text('Confirm on the other device', style: Fonts.body),
+            ],
+          )
+        else
+          const SizedBox(height: 20),
       ],
     );
   }

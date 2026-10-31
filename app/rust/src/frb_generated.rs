@@ -2573,6 +2573,18 @@ impl SseDecode for Option<bool> {
     }
 }
 
+impl SseDecode for crate::api::nudge::ShownCode {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_qr = <String>::sse_decode(deserializer);
+        let mut var_digits = <String>::sse_decode(deserializer);
+        return crate::api::nudge::ShownCode {
+            qr: var_qr,
+            digits: var_digits,
+        };
+    }
+}
+
 impl SseDecode for u8 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2939,6 +2951,24 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::nudge::OpenFile>
         self
     }
 }
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::nudge::ShownCode {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.qr.into_into_dart().into_dart(),
+            self.digits.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::nudge::ShownCode {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::nudge::ShownCode>
+    for crate::api::nudge::ShownCode
+{
+    fn into_into_dart(self) -> crate::api::nudge::ShownCode {
+        self
+    }
+}
 
 impl SseEncode for flutter_rust_bridge::for_generated::anyhow::Error {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -3298,6 +3328,14 @@ impl SseEncode for Option<bool> {
         if let Some(value) = self {
             <bool>::sse_encode(value, serializer);
         }
+    }
+}
+
+impl SseEncode for crate::api::nudge::ShownCode {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.qr, serializer);
+        <String>::sse_encode(self.digits, serializer);
     }
 }
 

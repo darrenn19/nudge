@@ -120,6 +120,14 @@ pub(crate) fn show(mut session: Session, title: String) {
                             }
                             woken.signal();
                         }
+                        (input::STREAM, Some(Input::AudioStays(name))) => {
+                            if name.is_empty() {
+                                log::info!("mirror audio: the phone sends its sound again");
+                            } else {
+                                log::info!("mirror audio: stays on the phone, on its {name}");
+                            }
+                            audio::set_stays(name);
+                        }
                         (input::STREAM, Some(Input::Resuming)) => {
                             log::info!("mirror: phone unlocked; waiting for it to allow sharing again");
                             chrome::set_notice(chrome::Notice::AllowAgain);
@@ -171,6 +179,7 @@ pub(crate) fn show(mut session: Session, title: String) {
         .name("nudge-mirror".into())
         .spawn(move || {
             control::set_sender(input_tx);
+            audio::set_stays(String::new());
             chrome::set_notice(chrome::Notice::None);
             // The settings it had last time (full screen and on top: `video`).
             if audio::wanted() {

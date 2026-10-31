@@ -23,6 +23,7 @@ mdns-sd = "0.21.6"
 rcgen = { version = "0.14.7", default-features = false, features = ["aws_lc_rs"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }
 socket2 = "0.6.5"
+spake2 = "0.4"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }

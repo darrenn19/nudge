@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -29,7 +29,7 @@ use crate::pack::{self, PACK_FILE_MAX, PACK_MAX_BYTES, PACK_MAX_FILES, PACK_MIN_
 use crate::pairing::{self, CODE_LIFETIME, PairingCode};
 use crate::protocol::{
     AwaitAnswer, Batch, Cancel as CancelSend, Clip, ClipImage, MirrorReply, Offer, PairAsk,
-    PairReply, PairRequest, Request, Response, Status,
+    PairDigits, PairDigitsReply, PairReply, PairRequest, Request, Response, Status,
 };
 use crate::transfer::{
     Cancel, CancelledBy, Landed, Progress, Stop, TransferStats, land, send_file_tracked,
@@ -479,7 +479,8 @@ pub enum NodeEvent {
     },
     /// A nearby device wants to pair without a QR code. Check both screens
     /// show `code`, then answer with `Node::answer_pair` (closed with
-    /// `OfferClosed` if it times out).
+    /// `OfferClosed` if it times out). `code` is empty when it typed in
+    /// the six digits this device shows: just "Pair with <name>?".
     PairAsked {
         id: u64,
         peer: Fingerprint,
@@ -643,8 +644,8 @@ struct State {
     web: Option<web::WebShare>,
     /// The last share's link, still saying it ended (for a while).
     web_ended: Option<web::Ended>,
-    /// The code this device is showing, and when it stops working.
-    pairing: Option<(PairingCode, Instant)>,
+    /// The code this device is showing, while it works.
+    pairing: Option<Showing>,
     active: HashMap<u64, Active>,
     /// Questions waiting for the user, by ID, with the batch they're about.
     questions: HashMap<u64, (BatchKey, tokio::sync::watch::Sender<Option<Verdict>>)>,
@@ -695,6 +696,38 @@ struct State {
     /// their own (batch 0) go by file.
     cancelled_batches: HashMap<BatchKey, (Instant, CancelledBy)>,
     cancelled_files: HashMap<InKey, (Instant, CancelledBy)>,
+}
+
+/// The pairing code this device shows: a QR code and six digits to type.
+struct Showing {
+    code: PairingCode,
+    digits: String,
+    deadline: Instant,
+    /// Typed-code attempts so far (`pairing::DIGIT_TRIES` allowed).
+    tries: u8,
+}
+
+/// What `Node::start_pairing` shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownCode {
+    /// The text for the QR code.
+    pub qr: String,
+    /// Six digits to type in on the other device instead.
+    pub digits: String,
+}
+
+/// How long typing a code looks for the device showing it.
+const DIGITS_LOOK_FOR: Duration = Duration::from_secs(8);
+
+/// How one device nearby answered a typed code.
+enum DigitsTry {
+    /// Not showing a code (or an older build, or unreachable).
+    NoCode,
+    /// Showing a different one.
+    Wrong,
+    Paired(Peer),
+    /// The right code, but its user said no.
+    Declined,
 }
 
 /// A paired device that answered counts as nearby this long, without
@@ -1163,32 +1196,43 @@ impl Node {
         }
     }
 
-    /// Start showing a pairing code. Returns the text to put in the QR code.
-    /// Any earlier code stops working. The code works once and expires after
-    /// `CODE_LIFETIME`; `NodeEvent::PairingClosed` is sent when it does.
-    pub fn start_pairing(&self) -> String {
+    /// Start showing a pairing code: a QR code, and six digits to type in
+    /// on the other device instead (`pair` with them there; this device's
+    /// user then confirms, `NodeEvent::PairAsked`). Any earlier code stops
+    /// working. The code works once and expires after `CODE_LIFETIME`, or
+    /// after `pairing::DIGIT_TRIES` wrong digits; `NodeEvent::PairingClosed`
+    /// is sent when it does.
+    pub fn start_pairing(&self) -> ShownCode {
         let code = PairingCode::new(
             self.shared.fingerprint,
             &self.shared.device_name,
             local_addrs(),
             self.shared.port,
         );
-        let uri = code.to_uri();
+        let shown = ShownCode {
+            qr: code.to_uri(),
+            digits: pairing::new_digits(),
+        };
         let deadline = Instant::now() + CODE_LIFETIME;
-        self.shared.state().pairing = Some((code, deadline));
+        self.shared.state().pairing = Some(Showing {
+            code,
+            digits: shown.digits.clone(),
+            deadline,
+            tries: 0,
+        });
         self.shared.tls.set_pairing_open(true);
 
         let shared = self.shared.clone();
         tokio::spawn(async move {
             tokio::time::sleep_until(deadline.into()).await;
             let mut state = shared.state();
-            if state.pairing.as_ref().is_some_and(|(_, d)| *d == deadline) {
+            if state.pairing.as_ref().is_some_and(|s| s.deadline == deadline) {
                 state.pairing = None;
                 drop(state);
                 shared.close_pairing();
             }
         });
-        uri
+        shown
     }
 
     /// Stop showing the pairing code early.
@@ -1198,9 +1242,13 @@ impl Node {
         }
     }
 
-    /// Pair with the device whose code was scanned. On success both devices
-    /// trust each other from now on.
+    /// Pair with the device whose code was scanned, or whose six digits
+    /// were typed in (`pair_digits`). On success both devices trust each
+    /// other from now on.
     pub async fn pair(&self, scanned: &str) -> Result<Peer> {
+        if let Some(digits) = pairing::clean_digits(scanned) {
+            return self.pair_digits(&digits).await;
+        }
         let code = PairingCode::parse(scanned)?;
         if code.fingerprint == self.shared.fingerprint {
             return Err(Error::BadPairingCode(
@@ -1237,6 +1285,45 @@ impl Node {
         self.shared.trust(code.fingerprint, &name)?;
         let peer = self.shared.peer(code.fingerprint);
         Ok(peer)
+    }
+
+    /// Pair with the device showing these six digits: every Nudge device
+    /// nearby is asked (for up to `DIGITS_LOOK_FOR`, as discovery finds
+    /// more), and the one showing them asks its user. Waits for the answer.
+    pub async fn pair_digits(&self, digits: &str) -> Result<Peer> {
+        let digits: Arc<str> = pairing::clean_digits(digits)
+            .ok_or_else(|| Error::BadPairingCode("type the 6 digits shown on the other device".into()))?
+            .into();
+        self.refresh();
+        let give_up = Instant::now() + DIGITS_LOOK_FOR;
+        let mut tried = HashSet::new();
+        let mut tries = tokio::task::JoinSet::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        let mut wrong = false;
+        loop {
+            // Done once all have answered, and the time's up or a device
+            // showing a code said these digits aren't it.
+            if tries.is_empty() && (wrong || Instant::now() >= give_up) {
+                break;
+            }
+            tokio::select! {
+                _ = tick.tick(), if Instant::now() < give_up => {
+                    let found: Vec<Fingerprint> = self.shared.state().nearby.keys().copied().collect();
+                    for fp in found {
+                        if fp != self.shared.fingerprint && tried.insert(fp) {
+                            tries.spawn(self.shared.clone().try_digits(fp, digits.clone()));
+                        }
+                    }
+                }
+                done = tries.join_next(), if !tries.is_empty() => match done {
+                    Some(Ok(DigitsTry::Paired(peer))) => return Ok(peer),
+                    Some(Ok(DigitsTry::Declined)) => return Err(Error::PairingDeclined),
+                    Some(Ok(DigitsTry::Wrong)) => wrong = true,
+                    _ => {}
+                },
+            }
+        }
+        Err(if wrong { Error::WrongPairingCode } else { Error::NoDeviceWithCode })
     }
 
     /// Forget a paired device. It will need a new QR pairing to send again.
@@ -2253,6 +2340,7 @@ impl Shared {
             }
             Request::Pair(request) => self.answer_pairing(stream, peer, request).await,
             Request::PairAsk(ask) => self.answer_pair_ask(stream, peer, ask).await,
+            Request::PairDigits(ask) => self.answer_pair_digits(stream, peer, ask).await,
             Request::Status(theirs) if trusted => {
                 self.record_remote_status(peer, theirs);
                 Status {
@@ -2670,7 +2758,137 @@ impl Shared {
 
     /// "Can we pair?" from a nearby device: ask the user, who compares the
     /// codes on both screens.
-    async fn answer_pair_ask<S>(&self, mut stream: S, peer: Fingerprint, ask: PairAsk) -> Result<()>
+    async fn answer_pair_ask<S>(&self, stream: S, peer: Fingerprint, ask: PairAsk) -> Result<()>
+    where
+        S: AsyncWrite + Unpin,
+    {
+        let code = pairing::compare_code(&self.fingerprint, &peer);
+        self.ask_to_pair(stream, peer, &ask.device_name, code).await
+    }
+
+    /// One device nearby, for `Node::pair_digits`.
+    async fn try_digits(self: Arc<Self>, peer: Fingerprint, digits: Arc<str>) -> DigitsTry {
+        let attempt = async {
+            // Trust exactly that device, for this one connection.
+            let tls = Tls::new(&self.identity, TrustedPeers::new([peer]))?;
+            let mut stream = connect_any(&tls, &self.addrs_of(&peer), peer).await?;
+            let (exchange, msg) = pairing::DigitsExchange::start(&digits, true);
+            PairDigits {
+                msg,
+                device_name: self.device_name.clone(),
+            }
+            .write_to(&mut stream)
+            .await?;
+            let reply = tokio::time::timeout(REQUEST_TIMEOUT, PairDigitsReply::read_from(&mut stream))
+                .await
+                .map_err(|_| Error::Unreachable)??;
+            let PairDigitsReply::Exchange { msg, confirm } = reply else {
+                return Ok(DigitsTry::NoCode);
+            };
+            let Some(key) = exchange.finish(&msg) else {
+                return Ok(DigitsTry::Wrong);
+            };
+            let me = self.fingerprint;
+            if !pairing::same(&confirm, &pairing::digits_confirm(&key, true, &me, &peer)) {
+                return Ok(DigitsTry::Wrong); // hanging up tells it so
+            }
+            stream.write_all(&pairing::digits_confirm(&key, false, &me, &peer)).await?;
+            stream.flush().await?;
+            // Its user is asked now.
+            let reply = tokio::time::timeout(
+                PAIR_ASK_TIMEOUT + Duration::from_secs(5),
+                PairReply::read_from(&mut stream),
+            )
+            .await
+            .map_err(|_| Error::PairingDeclined)??;
+            let name = match reply {
+                PairReply::Accept { device_name } => clean_name(&device_name),
+                PairReply::Reject => return Ok(DigitsTry::Declined),
+            };
+            let _ = stream.shutdown().await;
+            self.trust(peer, &name)?;
+            Ok::<_, Error>(DigitsTry::Paired(self.peer(peer)))
+        };
+        attempt.await.unwrap_or(DigitsTry::NoCode)
+    }
+
+    /// Someone typed in a code: if it's the one this device shows, ask the
+    /// user "Pair with <name>?" (`NodeEvent::PairAsked` with no compare
+    /// code).
+    async fn answer_pair_digits<S>(&self, mut stream: S, peer: Fingerprint, ask: PairDigits) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        // Count the attempt before answering: each one is a guess.
+        let digits = {
+            let mut state = self.state();
+            match state.pairing.as_mut() {
+                Some(s) if peer != self.fingerprint && Instant::now() < s.deadline && s.tries < pairing::DIGIT_TRIES => {
+                    s.tries += 1;
+                    Some(s.digits.clone())
+                }
+                _ => None,
+            }
+        };
+        let Some(digits) = digits else {
+            PairDigitsReply::NoCode.write_to(&mut stream).await?;
+            return Ok(());
+        };
+        let (exchange, msg) = pairing::DigitsExchange::start(&digits, false);
+        let key = exchange.finish(&ask.msg).ok_or(Error::Protocol("bad key exchange"))?;
+        let me = self.fingerprint;
+        PairDigitsReply::Exchange {
+            msg,
+            confirm: pairing::digits_confirm(&key, true, &peer, &me),
+        }
+        .write_to(&mut stream)
+        .await?;
+        // A typer with other digits hangs up here.
+        let mut theirs = [0u8; 32];
+        let right = matches!(
+            tokio::time::timeout(REQUEST_TIMEOUT, stream.read_exact(&mut theirs)).await,
+            Ok(Ok(_))
+        ) && pairing::same(&theirs, &pairing::digits_confirm(&key, false, &peer, &me));
+        if !right {
+            let used_up = {
+                let mut state = self.state();
+                let out = state
+                    .pairing
+                    .as_ref()
+                    .is_some_and(|s| s.digits == digits && s.tries >= pairing::DIGIT_TRIES);
+                if out {
+                    state.pairing = None;
+                }
+                out
+            };
+            if used_up {
+                self.close_pairing();
+            }
+            let _ = PairReply::Reject.write_to(&mut stream).await;
+            return Err(Error::WrongPairingCode);
+        }
+        // Used: it works once, whatever the answer.
+        let still_shown = {
+            let mut state = self.state();
+            let shown = state.pairing.as_ref().is_some_and(|s| s.digits == digits);
+            if shown {
+                state.pairing = None;
+            }
+            shown
+        };
+        if !still_shown {
+            // Used meanwhile by someone else, or closed.
+            let _ = PairReply::Reject.write_to(&mut stream).await;
+            return Err(Error::PairingRejected);
+        }
+        let result = self.ask_to_pair(stream, peer, &ask.device_name, String::new()).await;
+        self.close_pairing();
+        result
+    }
+
+    /// Asks the user whether to pair with `peer` (`code`: what both screens
+    /// show, or empty when it typed this device's code), then answers it.
+    async fn ask_to_pair<S>(&self, mut stream: S, peer: Fingerprint, name: &str, code: String) -> Result<()>
     where
         S: AsyncWrite + Unpin,
     {
@@ -2696,12 +2914,12 @@ impl Shared {
         let Some(id) = id else {
             return reject(stream).await;
         };
-        let name = clean_name(&ask.device_name);
+        let name = clean_name(name);
         self.emit(NodeEvent::PairAsked {
             id,
             peer,
             device_name: name.clone(),
-            code: pairing::compare_code(&self.fingerprint, &peer),
+            code,
         });
         let yes = matches!(
             tokio::time::timeout(PAIR_ASK_TIMEOUT, rx).await,
@@ -2908,9 +3126,9 @@ impl Shared {
         // Check and use up the code in one step, so it works exactly once.
         let accepted = {
             let mut state = self.state();
-            let valid = state.pairing.as_ref().is_some_and(|(code, deadline)| {
-                Instant::now() < *deadline
-                    && pairing::verify(&code.secret, &peer, &self.fingerprint, &request.proof)
+            let valid = state.pairing.as_ref().is_some_and(|s| {
+                Instant::now() < s.deadline
+                    && pairing::verify(&s.code.secret, &peer, &self.fingerprint, &request.proof)
             });
             if valid {
                 state.pairing = None;
@@ -3320,7 +3538,7 @@ mod tests {
         })
         .await;
         until(|| laptop.peers().iter().any(|p| p.fingerprint == phone_fp)).await;
-        phone.pair(&laptop.start_pairing()).await.unwrap();
+        phone.pair(&laptop.start_pairing().qr).await.unwrap();
         until(|| laptop.peers().iter().any(|p| p.paired)).await;
 
         // The phone goes quiet: gone from nearby, still remembered.
@@ -3359,7 +3577,7 @@ mod tests {
         let (l, p) = (&laptop.0, &phone.0);
         until(|| p.peers().iter().any(|x| x.fingerprint == l.fingerprint())).await;
         until(|| l.peers().iter().any(|x| x.fingerprint == p.fingerprint())).await;
-        p.pair(&l.start_pairing()).await.unwrap();
+        p.pair(&l.start_pairing().qr).await.unwrap();
         until(|| l.peers().iter().any(|x| x.paired)).await;
         (laptop, phone)
     }
@@ -3865,7 +4083,7 @@ mod tests {
                 .any(|p| p.fingerprint == laptop.fingerprint())
         })
         .await;
-        phone.pair(&laptop.start_pairing()).await.unwrap();
+        phone.pair(&laptop.start_pairing().qr).await.unwrap();
         until(|| laptop.peers().iter().any(|p| p.paired)).await;
 
         let size = 5 * crate::transfer::CHUNK_SIZE + 12_345;
@@ -3990,7 +4208,7 @@ mod tests {
         let (l, p) = (&laptop.0, &phone.0);
         until(|| p.peers().iter().any(|x| x.fingerprint == l.fingerprint())).await;
         until(|| l.peers().iter().any(|x| x.fingerprint == p.fingerprint())).await;
-        p.pair(&l.start_pairing()).await.unwrap();
+        p.pair(&l.start_pairing().qr).await.unwrap();
         until(|| l.peers().iter().any(|x| x.paired)).await;
         (laptop, phone)
     }

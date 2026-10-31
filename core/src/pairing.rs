@@ -8,10 +8,21 @@
 //! the other in its trusted list, and later connections need no prompt.
 //!
 //! A code works once and expires after `CODE_LIFETIME`.
+//!
+//! The same screen shows a six-digit code to type in on the other device
+//! instead (`new_digits`). The typing device tries every Nudge device
+//! nearby; with each it runs SPAKE2 keyed by the digits over the TLS
+//! connection, then both prove they got the same key (`digits_confirm`,
+//! bound to both fingerprints). Someone listening, or posing as either
+//! device, learns nothing about the digits and gets one guess per attempt;
+//! the code stops working after `DIGIT_TRIES` wrong ones. A match only
+//! asks: the code's owner confirms "Pair with <name>?".
 
 use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::time::Duration;
+
+use spake2::{Ed25519Group, Identity as SpakeId, Password, Spake2};
 
 use crate::identity::{Fingerprint, clean_name};
 use crate::{Error, Result};
@@ -145,6 +156,81 @@ pub fn compare_code(a: &Fingerprint, b: &Fingerprint) -> String {
     format!("{:03} {:03}", n / 1000, n % 1000)
 }
 
+/// Digits in a typed pairing code.
+pub const DIGITS: usize = 6;
+
+/// Wrong attempts a typed code allows before it stops working.
+pub const DIGIT_TRIES: u8 = 5;
+
+/// Length of a SPAKE2 message on the wire.
+pub const SPAKE_MSG_LEN: usize = 33;
+
+/// A fresh six-digit code, e.g. "042917".
+pub fn new_digits() -> String {
+    // Below the largest multiple of a million, so every code is as likely.
+    const LIMIT: u32 = u32::MAX - u32::MAX % 1_000_000;
+    loop {
+        let n = u32::from_be_bytes(random_bytes());
+        if n < LIMIT {
+            return format!("{:06}", n % 1_000_000);
+        }
+    }
+}
+
+/// The six digits in what was typed ("042 917", "042-917"), or `None`.
+pub fn clean_digits(typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    if !typed.chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-')) {
+        return None;
+    }
+    let digits: String = typed.chars().filter(char::is_ascii_digit).collect();
+    (digits.len() == DIGITS).then_some(digits)
+}
+
+/// One side of the key exchange for a typed code.
+pub struct DigitsExchange(Spake2<Ed25519Group>);
+
+impl DigitsExchange {
+    /// Start, as the device the code was typed into (`typer`) or the one
+    /// showing it. Returns the message to send.
+    pub fn start(digits: &str, typer: bool) -> (Self, [u8; SPAKE_MSG_LEN]) {
+        let (pw, a, b) = (
+            Password::new(digits.as_bytes()),
+            SpakeId::new(b"nudge typed code: typer"),
+            SpakeId::new(b"nudge typed code: shower"),
+        );
+        let (state, msg) = if typer {
+            Spake2::<Ed25519Group>::start_a(&pw, &a, &b)
+        } else {
+            Spake2::<Ed25519Group>::start_b(&pw, &a, &b)
+        };
+        let msg: [u8; SPAKE_MSG_LEN] = msg.try_into().expect("SPAKE2 messages are 33 bytes");
+        (Self(state), msg)
+    }
+
+    /// The shared key, given the other side's message. Equal on both sides
+    /// only if both used the same digits; `None` for a malformed message.
+    pub fn finish(self, theirs: &[u8; SPAKE_MSG_LEN]) -> Option<[u8; 32]> {
+        let key = self.0.finish(theirs).ok()?;
+        Some(blake3::derive_key("nudge typed code key v1", &key))
+    }
+}
+
+/// Proof of the shared key, from the code's owner (`from_shower`) or the
+/// typer, bound to both devices.
+pub fn digits_confirm(key: &[u8; 32], from_shower: bool, typer: &Fingerprint, shower: &Fingerprint) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(if from_shower { b"shower" } else { b"typer!" });
+    hasher.update(typer.as_bytes());
+    hasher.update(shower.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// Constant-time comparison of two confirmations.
+pub fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    blake3::Hash::from_bytes(*a) == blake3::Hash::from_bytes(*b)
+}
+
 /// Cryptographically secure random bytes from the TLS provider.
 pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
@@ -260,6 +346,39 @@ mod tests {
         assert!(PairingCode::parse(&good.replace("s=", "s=zz")).is_err());
         // Unknown fields are fine.
         assert!(PairingCode::parse(&format!("{good}&future=1")).is_ok());
+    }
+
+    #[test]
+    fn digits_look_right() {
+        for _ in 0..100 {
+            let d = new_digits();
+            assert_eq!(d.len(), 6);
+            assert_eq!(clean_digits(&d), Some(d));
+        }
+        assert_eq!(clean_digits(" 042 917 "), Some("042917".into()));
+        assert_eq!(clean_digits("042-917"), Some("042917".into()));
+        assert_eq!(clean_digits("04291"), None);
+        assert_eq!(clean_digits("0429178"), None);
+        assert_eq!(clean_digits("nudge:pair?v=1"), None);
+    }
+
+    #[test]
+    fn digits_exchange_agrees_only_on_the_same_code() {
+        let (typer, shower) = (fp(), fp());
+        let run = |typed: &str, shown: &str| {
+            let (t, t_msg) = DigitsExchange::start(typed, true);
+            let (s, s_msg) = DigitsExchange::start(shown, false);
+            let (tk, sk) = (t.finish(&s_msg).unwrap(), s.finish(&t_msg).unwrap());
+            (
+                same(&digits_confirm(&tk, true, &typer, &shower), &digits_confirm(&sk, true, &typer, &shower)),
+                same(&digits_confirm(&tk, false, &typer, &shower), &digits_confirm(&sk, false, &typer, &shower)),
+            )
+        };
+        assert_eq!(run("123456", "123456"), (true, true));
+        assert_eq!(run("123456", "123457"), (false, false));
+        // Each side's proof differs, so one can't be echoed back as the other.
+        let key = [7u8; 32];
+        assert!(!same(&digits_confirm(&key, true, &typer, &shower), &digits_confirm(&key, false, &typer, &shower)));
     }
 
     #[test]

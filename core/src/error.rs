@@ -47,6 +47,15 @@ pub enum Error {
     #[error("the other device didn't accept the pairing code (it may have expired)")]
     PairingRejected,
 
+    #[error("no device nearby is showing that code")]
+    NoDeviceWithCode,
+
+    #[error("that code isn't right (check the 6 digits on the other device)")]
+    WrongPairingCode,
+
+    #[error("the other device declined to pair")]
+    PairingDeclined,
+
     #[error("couldn't reach the other device")]
     Unreachable,
 

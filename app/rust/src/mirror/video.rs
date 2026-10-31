@@ -420,6 +420,14 @@ fn more_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING | check(on_top), MENU_ON_TOP, w!("Keep on top"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING | check(audio), MENU_AUDIO, w!("Play phone audio on this PC"));
+        // Shown, not chosen: why the sound isn't here.
+        let stays: Option<Vec<u16>> = audio
+            .then(super::audio::stays)
+            .flatten()
+            .map(|name| format!("    Playing on the phone's {name}").encode_utf16().chain([0]).collect());
+        if let Some(text) = &stays {
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, windows::core::PCWSTR(text.as_ptr()));
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, MENU_STOP, w!("Stop sharing"));
         // Under "...", left-aligned with it.

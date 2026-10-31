@@ -11,7 +11,7 @@ part 'nudge.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `deliver`, `into_outgoing`, `mirror_title`, `parse_id`, `route_name`, `running_core`, `runtime`, `set_native`, `start_core`, `take_early`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Core`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<NudgeApp>>
 abstract class NudgeApp implements RustOpaqueInterface {
@@ -75,7 +75,8 @@ abstract class NudgeApp implements RustOpaqueInterface {
   /// for a window that opens after one started.
   List<MirrorSession> mirrorSessions();
 
-  /// Pair with the device showing `code` (scanned or pasted).
+  /// Pair with the device showing `code`: its six digits (typed in; its
+  /// user confirms) or its QR code (scanned).
   Future<DeviceInfo> pair({required String code});
 
   /// The code both screens show while pairing with a nearby device.
@@ -155,9 +156,12 @@ abstract class NudgeApp implements RustOpaqueInterface {
     platform: platform,
   );
 
-  /// Show a pairing code: returns the text for the QR code. It works once
-  /// and expires after five minutes (`AppEvent::PairingClosed`).
-  String startPairing();
+  /// Show a pairing code: the text for the QR code, and six digits to
+  /// type in on the other device instead (this device's user then
+  /// confirms, `AppEvent::PairAsked` with no code). It works once and
+  /// expires after five minutes or five wrong tries
+  /// (`AppEvent::PairingClosed`).
+  ShownCode startPairing();
 
   /// Share with browsers, for people without Nudge: returns the link for
   /// the QR code. Tabs that open it appear in `devices` with platform
@@ -461,4 +465,26 @@ class OpenFile {
           runtimeType == other.runtimeType &&
           fd == other.fd &&
           name == other.name;
+}
+
+/// The pairing code this device shows (`NudgeApp::start_pairing`).
+class ShownCode {
+  /// The text for the QR code.
+  final String qr;
+
+  /// Six digits to type in on the other device.
+  final String digits;
+
+  const ShownCode({required this.qr, required this.digits});
+
+  @override
+  int get hashCode => qr.hashCode ^ digits.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ShownCode &&
+          runtimeType == other.runtimeType &&
+          qr == other.qr &&
+          digits == other.digits;
 }

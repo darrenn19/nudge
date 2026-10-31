@@ -128,7 +128,7 @@ class MirrorService : Service() {
 
         /** RECORD_AUDIO was just granted ([AudioPermissionActivity]). */
         fun audioAllowed() {
-            running?.let { s -> s.main.post { if (s.audioWanted) s.startAudio() } }
+            running?.let { s -> s.main.post { s.updateAudio() } }
         }
     }
 
@@ -151,9 +151,6 @@ class MirrorService : Service() {
     /** The PC wants this phone's sound ([AudioCapture]); main thread. */
     private var audioWanted = false
     private var audio: AudioCapture? = null
-
-    /** The media volume before the sound moved to the PC, to put back. */
-    private var volumeBefore: Int? = null
 
     /** The PC is in game mode: a smaller picture ([GAME_MAX_SIDE]). */
     @Volatile
@@ -343,7 +340,9 @@ class MirrorService : Service() {
             startCapture(mp)
             requestKeyframe()
             Log.i(TAG, "mirroring: sharing again")
-            if (audioWanted) startAudio()
+            // The old capture ended with the old projection.
+            stopAudioCapture()
+            updateAudio()
         } catch (e: Exception) {
             Log.w(TAG, "mirroring: couldn't share again", e)
             finish()
@@ -519,18 +518,39 @@ class MirrorService : Service() {
         main.post {
             if (stopping) return@post
             audioWanted = on
-            if (on) startAudio() else stopAudio()
+            updateAudio()
+        }
+    }
+
+    /** What the PC was last told about headphones ([Core.mirrorAudioStays]). */
+    private var saidStays = ""
+
+    /**
+     * Where the sound goes, when the PC asks and when headphones come or
+     * go: to the PC (captured, the speaker silent meanwhile: [PhoneSound]),
+     * or, while it plays on headphones, it stays on them and the PC is told
+     * why it hears nothing. Main thread.
+     */
+    private fun updateAudio() {
+        if (stopping) return
+        val headphones = if (audioWanted) PhoneSound.headphones(this) else null
+        if (audioWanted && headphones == null) startAudioCapture() else stopAudioCapture()
+        PhoneSound.onChange = if (audioWanted) ({ updateAudio() }) else null
+        PhoneSound.setQuiet(this, audio != null)
+        val stays = headphones.orEmpty()
+        if (session >= 0 && stays != saidStays) {
+            saidStays = stays
+            Core.mirrorAudioStays(session, stays)
+            Log.i(TAG, if (stays.isEmpty()) "mirror audio: to the PC" else "mirror audio: stays on the $stays")
         }
     }
 
     /**
-     * Sends the sound to the PC, and turns the phone's own media volume
-     * down meanwhile, so it plays there instead of here (capture is meant
-     * to be unaffected by the volume: "mirror audio: ... peak" in the log
-     * shows what's captured). The first time, Android's permission is
-     * asked for from a notification.
+     * Captures the sound for the PC (capture is unaffected by the phone's
+     * volume: "mirror audio: ... peak" in the log shows what's captured).
+     * The first time, Android's permission is asked for from a notification.
      */
-    private fun startAudio() {
+    private fun startAudioCapture() {
         val mp = projection ?: return
         if (audio != null || session < 0) return
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -552,20 +572,11 @@ class MirrorService : Service() {
         val capture = AudioCapture(mp, session)
         if (!capture.start()) return
         audio = capture
-        val am = getSystemService(android.media.AudioManager::class.java)
-        if (volumeBefore == null) {
-            volumeBefore = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC)
-            runCatching { am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, 0, 0) }
-        }
     }
 
-    private fun stopAudio() {
+    private fun stopAudioCapture() {
         audio?.stop()
         audio = null
-        val before = volumeBefore ?: return
-        volumeBefore = null
-        val am = getSystemService(android.media.AudioManager::class.java)
-        runCatching { am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, before, 0) }
     }
 
     /**
@@ -761,7 +772,9 @@ class MirrorService : Service() {
             main.post { runCatching { applicationContext.startForegroundService(next) } }
         }
         control?.stop()
-        stopAudio()
+        stopAudioCapture()
+        PhoneSound.onChange = null
+        PhoneSound.setQuiet(this, false)
         unlockWatch?.let { runCatching { unregisterReceiver(it) } }
         unlockWatch = null
         Notifications.cancel(this, Notifications.RESUME_ID)

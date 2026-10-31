@@ -28,6 +28,7 @@
 //! | 12 Resuming | (none): from the shared device: it's unlocked, but its system stopped the screen capture at the lock (Android 16+), so its user is asked to allow sharing again; the picture carries on once they do |
 //! | 13 View | long side u16: from the viewer: the picture's longer side as shown now, in its pixels. The shared device needn't send more: fewer pixels encode and travel faster |
 //! | 11 Audio | u8 (1 on, 0 off): from the viewer: play the shared device's sound here. The shared device sends it on [`AUDIO_STREAM`] as raw PCM (48 kHz, stereo, 16-bit little-endian, 10 ms per frame, each a keyframe) |
+//! | 14 AudioStays | UTF-8 name, at most [`MAX_TEXT`] bytes: from the shared device, after `Audio`: its sound plays on headphones there (named), so it stays there and isn't sent; empty: it's sent again |
 //! | 8 Mode | flags u8 (1 = game mode): the viewer's mode; the shared device trades picture size for latency in game mode |
 //!
 //! Keys with mods: Ctrl+Backspace / Ctrl+Delete delete a word, Ctrl+Left /
@@ -72,6 +73,7 @@ const LOCKED: u8 = 10;
 const AUDIO: u8 = 11;
 const RESUMING: u8 = 12;
 const VIEW: u8 = 13;
+const AUDIO_STAYS: u8 = 14;
 
 /// `Mode` flag: game mode is on.
 pub const GAME: u8 = 1;
@@ -185,9 +187,24 @@ pub enum Input {
     /// From the viewer: play the shared device's sound on the viewer
     /// (true), or leave it on the shared device.
     Audio(bool),
+    /// From the shared device, while the viewer wants its sound: it plays
+    /// on headphones there (their name), so it stays there; empty: it's
+    /// sent again. Headphones on both sides are often the same pair, which
+    /// plays one device at a time, and the phone can't go quiet on them
+    /// (its volume is the headphones' own).
+    AudioStays(String),
     /// The viewer's mode (`GAME`): sent when it changes. Older shared
     /// devices ignore it.
     Mode(u8),
+}
+
+/// `t`, cut to at most [`MAX_TEXT`] bytes on a character.
+fn cut(t: &str) -> &str {
+    let mut end = t.len().min(MAX_TEXT);
+    while !t.is_char_boundary(end) {
+        end -= 1;
+    }
+    &t[..end]
 }
 
 impl Input {
@@ -209,12 +226,8 @@ impl Input {
             Input::Key(k, 0) => vec![KEY, *k as u8],
             Input::Key(k, mods) => vec![KEY, *k as u8, *mods],
             Input::Text(t) => {
-                let mut end = t.len().min(MAX_TEXT);
-                while !t.is_char_boundary(end) {
-                    end -= 1;
-                }
                 let mut m = vec![TEXT];
-                m.extend_from_slice(&t.as_bytes()[..end]);
+                m.extend_from_slice(cut(t).as_bytes());
                 m
             }
             Input::Status(s) => vec![STATUS, *s as u8],
@@ -230,6 +243,11 @@ impl Input {
             Input::Locked(l) => vec![LOCKED, u8::from(*l)],
             Input::Audio(on) => vec![AUDIO, u8::from(*on)],
             Input::Resuming => vec![RESUMING],
+            Input::AudioStays(name) => {
+                let mut m = vec![AUDIO_STAYS];
+                m.extend_from_slice(cut(name).as_bytes());
+                m
+            }
             Input::View(long) => {
                 let mut m = vec![VIEW];
                 m.extend_from_slice(&long.to_be_bytes());
@@ -287,6 +305,7 @@ impl Input {
             LOCKED if !b.is_empty() => Input::Locked(b[0] != 0),
             AUDIO if !b.is_empty() => Input::Audio(b[0] != 0),
             RESUMING => Input::Resuming,
+            AUDIO_STAYS if b.len() <= MAX_TEXT => Input::AudioStays(String::from_utf8(b.to_vec()).ok()?),
             VIEW if b.len() >= 2 => Input::View(u16_at(0)),
             SWIPE if b.len() >= 8 => Input::Swipe {
                 x: u16_at(0),
@@ -321,6 +340,8 @@ mod tests {
             Input::Locked(false),
             Input::Audio(true),
             Input::Resuming,
+            Input::AudioStays("soundcore Liberty 5 Pro".into()),
+            Input::AudioStays(String::new()),
             Input::View(1400),
             Input::Swipe { x: 3, y: 4, dx: -250, dy: 1234 },
             Input::Text("héllo 👋".into()),

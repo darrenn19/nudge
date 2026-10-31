@@ -40,10 +40,20 @@
 //! 1. Scanner → `PairRequest` (header, proof of the QR secret, device name)
 //! 2. Code owner → `PairReply` (accept with its device name, or reject)
 //!
+//! Pairing with a typed six-digit code (see `pairing`), to each device nearby:
+//! 1. Typer → `PairDigits` (header, its SPAKE2 message, device name)
+//! 2. Other → `PairDigitsReply`: `NoCode` (not showing one; done), or its
+//!    SPAKE2 message and key confirmation
+//! 3. Typer → its own key confirmation (32 bytes), if the other's was right
+//!    (else it hangs up: wrong code)
+//! 4. Other → `PairReply`, once its user said yes or no. Builds from before
+//!    typed codes close the connection at step 1.
+//!
 //! All integers are big-endian.
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::pairing::SPAKE_MSG_LEN;
 use crate::{Error, PROTOCOL_VERSION, Result};
 
 /// First bytes of every connection, so stray traffic fails fast.
@@ -81,6 +91,8 @@ const KIND_CLIP_IMAGE: u8 = 9;
 const KIND_CANCEL: u8 = 10;
 /// New in a compatible way: older builds of the same version refuse it.
 const KIND_MIRROR: u8 = 11;
+/// Pair with a typed code (`PairDigits`).
+const KIND_PAIR_DIGITS: u8 = 12;
 
 /// Header that opens every connection.
 fn put_header(buf: &mut Vec<u8>, kind: u8) {
@@ -145,6 +157,8 @@ pub enum Request {
     Pair(PairRequest),
     /// Pair without a code: the other side's user confirms.
     PairAsk(PairAsk),
+    /// Pair with a code typed in on the asking device.
+    PairDigits(PairDigits),
     /// Swap settings between paired devices.
     Status(Status),
     /// "What did your user say about this send?" Answered once they have.
@@ -168,6 +182,7 @@ impl Request {
             KIND_PACK => Ok(Self::File(Offer::read_body(r, true).await?)),
             KIND_PAIR => Ok(Self::Pair(PairRequest::read_body(r).await?)),
             KIND_PAIR_ASK => Ok(Self::PairAsk(PairAsk::read_body(r).await?)),
+            KIND_PAIR_DIGITS => Ok(Self::PairDigits(PairDigits::read_body(r).await?)),
             KIND_STATUS => Ok(Self::Status(Status::read_body(r).await?)),
             KIND_AWAIT => Ok(Self::AwaitAnswer(AwaitAnswer {
                 batch: r.read_u64().await?,
@@ -213,6 +228,74 @@ impl PairAsk {
     async fn read_body<R: AsyncRead + Unpin>(r: &mut R) -> Result<Self> {
         let device_name = read_string(r, MAX_DEVICE_NAME_LEN, "device name too long").await?;
         Ok(Self { device_name })
+    }
+}
+
+/// "Pair with the code I typed": the typer's SPAKE2 message, keyed by the
+/// six digits. Answered with a `PairDigitsReply`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairDigits {
+    pub msg: [u8; SPAKE_MSG_LEN],
+    pub device_name: String,
+}
+
+impl PairDigits {
+    pub async fn write_to<W: AsyncWrite + Unpin>(&self, w: &mut W) -> Result<()> {
+        let name = truncate(&self.device_name, MAX_DEVICE_NAME_LEN);
+        let mut buf = Vec::with_capacity(7 + SPAKE_MSG_LEN + 2 + name.len());
+        put_header(&mut buf, KIND_PAIR_DIGITS);
+        buf.extend_from_slice(&self.msg);
+        put_string(&mut buf, name);
+        w.write_all(&buf).await?;
+        w.flush().await?;
+        Ok(())
+    }
+
+    async fn read_body<R: AsyncRead + Unpin>(r: &mut R) -> Result<Self> {
+        let mut msg = [0u8; SPAKE_MSG_LEN];
+        r.read_exact(&mut msg).await?;
+        let device_name = read_string(r, MAX_DEVICE_NAME_LEN, "device name too long").await?;
+        Ok(Self { msg, device_name })
+    }
+}
+
+/// Answer to `PairDigits`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairDigitsReply {
+    /// Not showing a code (or it's used up).
+    NoCode,
+    /// This side's SPAKE2 message, and proof of the key it got.
+    Exchange { msg: [u8; SPAKE_MSG_LEN], confirm: [u8; 32] },
+}
+
+impl PairDigitsReply {
+    pub async fn write_to<W: AsyncWrite + Unpin>(&self, w: &mut W) -> Result<()> {
+        let mut buf = Vec::with_capacity(1 + SPAKE_MSG_LEN + 32);
+        match self {
+            Self::NoCode => buf.push(0),
+            Self::Exchange { msg, confirm } => {
+                buf.push(1);
+                buf.extend_from_slice(msg);
+                buf.extend_from_slice(confirm);
+            }
+        }
+        w.write_all(&buf).await?;
+        w.flush().await?;
+        Ok(())
+    }
+
+    pub async fn read_from<R: AsyncRead + Unpin>(r: &mut R) -> Result<Self> {
+        match r.read_u8().await? {
+            0 => Ok(Self::NoCode),
+            1 => {
+                let mut msg = [0u8; SPAKE_MSG_LEN];
+                r.read_exact(&mut msg).await?;
+                let mut confirm = [0u8; 32];
+                r.read_exact(&mut confirm).await?;
+                Ok(Self::Exchange { msg, confirm })
+            }
+            _ => Err(Error::Protocol("unknown typed-code reply")),
+        }
     }
 }
 
@@ -891,6 +974,28 @@ mod tests {
         );
         // A pairing request is not a file offer.
         assert!(Offer::read_from(&mut buf.as_slice()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn typed_code_messages_round_trip() {
+        let ask = PairDigits {
+            msg: [9; SPAKE_MSG_LEN],
+            device_name: "Work laptop".into(),
+        };
+        let mut buf = Vec::new();
+        ask.write_to(&mut buf).await.unwrap();
+        assert_eq!(
+            Request::read_from(&mut buf.as_slice()).await.unwrap(),
+            Request::PairDigits(ask)
+        );
+        for reply in [
+            PairDigitsReply::NoCode,
+            PairDigitsReply::Exchange { msg: [3; SPAKE_MSG_LEN], confirm: [4; 32] },
+        ] {
+            let mut buf = Vec::new();
+            reply.write_to(&mut buf).await.unwrap();
+            assert_eq!(PairDigitsReply::read_from(&mut buf.as_slice()).await.unwrap(), reply);
+        }
     }
 
     #[tokio::test]

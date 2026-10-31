@@ -135,7 +135,7 @@ async fn discover_pair_and_send() {
     assert!(error.contains("not trusted"), "{error}");
 
     // Laptop shows a code; phone scans it.
-    let code = laptop.node.start_pairing();
+    let code = laptop.node.start_pairing().qr;
     let paired = phone.node.pair(&code).await.unwrap();
     assert_eq!(paired.fingerprint, laptop.node.fingerprint());
     assert_eq!(paired.device_name, "Laptop");
@@ -232,7 +232,7 @@ async fn wrong_code_is_rejected() {
     let mut phone = start("Phone", udp_b, udp_a).await;
     wait_until_seen(&mut phone, &laptop).await;
 
-    let code = laptop.node.start_pairing();
+    let code = laptop.node.start_pairing().qr;
     // Same device and address, different secret.
     let secret_start = code.find("&s=").unwrap() + 3;
     let mut forged = code.clone();
@@ -260,7 +260,7 @@ async fn paired(laptop_idle: Option<Duration>) -> (TestNode, TestNode) {
     let mut phone = start("Phone", udp_b, udp_a).await;
     wait_until_seen(&mut phone, &laptop).await;
     wait_until_seen(&mut laptop, &phone).await;
-    let code = laptop.node.start_pairing();
+    let code = laptop.node.start_pairing().qr;
     phone.node.pair(&code).await.unwrap();
     (laptop, phone)
 }
@@ -353,7 +353,7 @@ async fn receiver_is_asked_once_per_send() {
     let mut phone = start("Phone", udp_b, udp_a).await;
     wait_until_seen(&mut phone, &laptop).await;
     wait_until_seen(&mut laptop, &phone).await;
-    phone.node.pair(&laptop.node.start_pairing()).await.unwrap();
+    phone.node.pair(&laptop.node.start_pairing().qr).await.unwrap();
     let to = laptop.node.fingerprint();
     let from = phone.node.fingerprint();
 
@@ -426,7 +426,7 @@ async fn pairing_again_replaces_the_old_entry() {
         wait_until_seen(&mut old_phone, &laptop).await;
         old_phone
             .node
-            .pair(&laptop.node.start_pairing())
+            .pair(&laptop.node.start_pairing().qr)
             .await
             .unwrap();
         wait_for(&mut laptop.events, |e| {
@@ -446,7 +446,7 @@ async fn pairing_again_replaces_the_old_entry() {
     wait_until_seen(&mut new_phone, &laptop).await;
     new_phone
         .node
-        .pair(&laptop.node.start_pairing())
+        .pair(&laptop.node.start_pairing().qr)
         .await
         .unwrap();
     let paired: Vec<_> = laptop
@@ -457,6 +457,76 @@ async fn pairing_again_replaces_the_old_entry() {
         .collect();
     assert_eq!(paired.len(), 1, "{paired:?}");
     assert_eq!(paired[0].fingerprint, new_phone.node.fingerprint());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_digits_pair_after_a_yes() {
+    let (udp_a, udp_b) = (free_udp_port(), free_udp_port());
+    let mut laptop = start("Laptop", udp_a, udp_b).await;
+    let mut phone = start("Phone", udp_b, udp_a).await;
+    wait_until_seen(&mut phone, &laptop).await;
+    wait_until_seen(&mut laptop, &phone).await;
+
+    // Nothing shown: no device has the code.
+    let err = phone.node.pair("123456").await.unwrap_err();
+    assert!(matches!(err, Error::NoDeviceWithCode), "{err:?}");
+
+    // Other digits: wrong, and the laptop isn't asked.
+    let shown = laptop.node.start_pairing().digits;
+    let typo = format!("{:06}", (shown.parse::<u32>().unwrap() + 1) % 1_000_000);
+    let err = phone.node.pair(&typo).await.unwrap_err();
+    assert!(matches!(err, Error::WrongPairingCode), "{err:?}");
+
+    // The right digits (typed with a space): asked by name, without a
+    // compare code. Declined: not paired, and the code is used up.
+    let typed = format!("{} {}", &shown[..3], &shown[3..]);
+    let (asked, ()) = tokio::join!(phone.node.pair(&typed), async {
+        let (id, name, code) = wait_for(&mut laptop.events, |e| match e {
+            NodeEvent::PairAsked { id, device_name, code, .. } => Some((*id, device_name.clone(), code.clone())),
+            _ => None,
+        })
+        .await;
+        assert_eq!(name, "Phone");
+        assert!(code.is_empty());
+        laptop.node.answer_pair(id, false);
+    });
+    assert!(matches!(asked, Err(Error::PairingDeclined)), "{asked:?}");
+    assert!(laptop.node.peers().iter().all(|p| !p.paired));
+    let err = phone.node.pair(&shown).await.unwrap_err();
+    assert!(matches!(err, Error::NoDeviceWithCode), "{err:?}");
+
+    // A new code, accepted: paired on both sides.
+    let shown = laptop.node.start_pairing().digits;
+    let (asked, ()) = tokio::join!(phone.node.pair(&shown), async {
+        let id = wait_for(&mut laptop.events, |e| match e {
+            NodeEvent::PairAsked { id, .. } => Some(*id),
+            _ => None,
+        })
+        .await;
+        laptop.node.answer_pair(id, true);
+    });
+    assert_eq!(asked.unwrap().device_name, "Laptop");
+    assert!(laptop.node.peers().iter().any(|p| p.paired && p.device_name == "Phone"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_digits_stop_working_after_wrong_tries() {
+    let (udp_a, udp_b) = (free_udp_port(), free_udp_port());
+    let mut laptop = start("Laptop", udp_a, udp_b).await;
+    let mut phone = start("Phone", udp_b, udp_a).await;
+    wait_until_seen(&mut phone, &laptop).await;
+    wait_until_seen(&mut laptop, &phone).await;
+
+    let shown = laptop.node.start_pairing().digits;
+    let wrong = format!("{:06}", (shown.parse::<u32>().unwrap() + 1) % 1_000_000);
+    for _ in 0..nudge_core::pairing::DIGIT_TRIES {
+        let err = phone.node.pair(&wrong).await.unwrap_err();
+        assert!(matches!(err, Error::WrongPairingCode), "{err:?}");
+    }
+    wait_for(&mut laptop.events, |e| matches!(e, NodeEvent::PairingClosed).then_some(())).await;
+    // Even the right digits don't work now.
+    let err = phone.node.pair(&shown).await.unwrap_err();
+    assert!(matches!(err, Error::NoDeviceWithCode), "{err:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -527,7 +597,7 @@ async fn sender_sees_pending_and_the_other_sides_setting() {
     let mut phone = start("Phone", udp_b, udp_a).await;
     wait_until_seen(&mut phone, &laptop).await;
     wait_until_seen(&mut laptop, &phone).await;
-    phone.node.pair(&laptop.node.start_pairing()).await.unwrap();
+    phone.node.pair(&laptop.node.start_pairing().qr).await.unwrap();
     let to = laptop.node.fingerprint();
     let from = phone.node.fingerprint();
     let dir = tempfile::tempdir().unwrap();

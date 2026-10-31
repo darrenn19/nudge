@@ -99,11 +99,14 @@ object Background : Core.Listener {
                 )
             }
             "pairAsked" -> if (!inFront) {
+                val name = e.getString("name")
+                val code = e.getString("code")
+                // No code to compare: it typed in this phone's six digits.
                 Notifications.offer(
                     context,
                     id,
-                    "${e.getString("name")} wants to pair",
-                    "Check it shows ${e.getString("code")}",
+                    if (code.isEmpty()) "Pair with $name?" else "$name wants to pair",
+                    if (code.isEmpty()) "$name entered your pairing code" else "Check it shows $code",
                     pairing = true,
                 )
             }

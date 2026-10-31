@@ -40,6 +40,15 @@ pub fn init_app() {
     flutter_rust_bridge::setup_backtrace();
 }
 
+/// The pairing code this device shows (`NudgeApp::start_pairing`).
+#[derive(Debug, Clone)]
+pub struct ShownCode {
+    /// The text for the QR code.
+    pub qr: String,
+    /// Six digits to type in on the other device.
+    pub digits: String,
+}
+
 /// A device as the app shows it.
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
@@ -547,12 +556,19 @@ impl NudgeApp {
         self.node.set_download_dir(PathBuf::from(dir));
     }
 
-    /// Show a pairing code: returns the text for the QR code. It works once
-    /// and expires after five minutes (`AppEvent::PairingClosed`).
+    /// Show a pairing code: the text for the QR code, and six digits to
+    /// type in on the other device instead (this device's user then
+    /// confirms, `AppEvent::PairAsked` with no code). It works once and
+    /// expires after five minutes or five wrong tries
+    /// (`AppEvent::PairingClosed`).
     #[frb(sync)]
-    pub fn start_pairing(&self) -> String {
+    pub fn start_pairing(&self) -> ShownCode {
         let _guard = runtime().enter();
-        self.node.start_pairing()
+        let shown = self.node.start_pairing();
+        ShownCode {
+            qr: shown.qr,
+            digits: shown.digits,
+        }
     }
 
     #[frb(sync)]
@@ -560,7 +576,8 @@ impl NudgeApp {
         self.node.cancel_pairing();
     }
 
-    /// Pair with the device showing `code` (scanned or pasted).
+    /// Pair with the device showing `code`: its six digits (typed in; its
+    /// user confirms) or its QR code (scanned).
     pub async fn pair(&self, code: String) -> Result<DeviceInfo> {
         let node = self.node.clone();
         let peer = runtime()

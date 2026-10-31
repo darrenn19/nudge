@@ -44,13 +44,14 @@ enum Command {
         /// The other device's fingerprint, from `nudge id` on that device.
         fingerprint: String,
     },
-    /// Pair with another device by QR code.
+    /// Pair with another device by code.
     ///
-    /// Without a code: show this device's code (as a QR in the terminal) and
-    /// wait for the other device to scan it. With a code: pair with the
-    /// device that is showing it.
+    /// Without a code: show this device's code (a QR in the terminal, and
+    /// six digits) and wait for the other device to use it. With a code:
+    /// pair with the device that is showing it.
     Pair {
-        /// Pairing code text (starts with `nudge:pair?`), from the other device.
+        /// The six digits shown on the other device (it asks its user), or
+        /// its QR code's text (starts with `nudge:pair?`).
         code: Option<String>,
     },
     /// List nearby and paired devices.
@@ -301,9 +302,10 @@ fn print_qr(text: &str) {
 /// Show a pairing code and wait until someone uses it (or it expires).
 async fn show_pairing_code(node: &Node, events: &mut UnboundedReceiver<NodeEvent>) -> Result<()> {
     let code = node.start_pairing();
-    print_qr(&code);
-    println!("Scan this with Nudge on your phone, or on another computer run:");
-    println!("  nudge pair \"{code}\"");
+    print_qr(&code.qr);
+    let digits = format!("{} {}", &code.digits[..3], &code.digits[3..]);
+    println!("Scan this with Nudge on your phone, or type in this code: {digits}");
+    println!("(on another computer: nudge pair {})", code.digits);
     println!("The code works once and expires in 5 minutes.\n");
     while let Some(event) = events.recv().await {
         match event {
@@ -315,7 +317,18 @@ async fn show_pairing_code(node: &Node, events: &mut UnboundedReceiver<NodeEvent
                 );
                 return Ok(());
             }
-            NodeEvent::PairingClosed => anyhow::bail!("the pairing code expired"),
+            // Typed in on the other device: ask here.
+            NodeEvent::PairAsked { id, device_name, code, .. } if code.is_empty() => {
+                println!("{device_name} typed in this code. Pair with {device_name}? [y/N]");
+                let yes = tokio::task::spawn_blocking(|| {
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).is_ok() && line.trim().eq_ignore_ascii_case("y")
+                })
+                .await
+                .unwrap_or(false);
+                node.answer_pair(id, yes);
+            }
+            NodeEvent::PairingClosed => anyhow::bail!("the pairing code expired or was used"),
             _ => {}
         }
     }

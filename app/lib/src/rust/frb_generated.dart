@@ -236,7 +236,7 @@ abstract class RustLibApi extends BaseApi {
     required String platform,
   });
 
-  String crateApiNudgeNudgeAppStartPairing({required NudgeApp that});
+  ShownCode crateApiNudgeNudgeAppStartPairing({required NudgeApp that});
 
   Future<String> crateApiNudgeNudgeAppStartWebShare({required NudgeApp that});
 
@@ -1393,7 +1393,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   );
 
   @override
-  String crateApiNudgeNudgeAppStartPairing({required NudgeApp that}) {
+  ShownCode crateApiNudgeNudgeAppStartPairing({required NudgeApp that}) {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
@@ -1405,7 +1405,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 34)!;
         },
         codec: SseCodec(
-          decodeSuccessData: sse_decode_String,
+          decodeSuccessData: sse_decode_shown_code,
           decodeErrorData: null,
         ),
         constMeta: kCrateApiNudgeNudgeAppStartPairingConstMeta,
@@ -1946,6 +1946,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  ShownCode dco_decode_shown_code(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return ShownCode(
+      qr: dco_decode_String(arr[0]),
+      digits: dco_decode_String(arr[1]),
+    );
+  }
+
+  @protected
   int dco_decode_u_8(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as int;
@@ -2358,6 +2370,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  ShownCode sse_decode_shown_code(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_qr = sse_decode_String(deserializer);
+    var var_digits = sse_decode_String(deserializer);
+    return ShownCode(qr: var_qr, digits: var_digits);
+  }
+
+  @protected
   int sse_decode_u_8(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return deserializer.buffer.getUint8();
@@ -2765,6 +2785,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_shown_code(ShownCode self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.qr, serializer);
+    sse_encode_String(self.digits, serializer);
+  }
+
+  @protected
   void sse_encode_u_8(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     serializer.buffer.putUint8(self);
@@ -2894,7 +2921,8 @@ class NudgeAppImpl extends RustOpaque implements NudgeApp {
   List<MirrorSession> mirrorSessions() =>
       RustLib.instance.api.crateApiNudgeNudgeAppMirrorSessions(that: this);
 
-  /// Pair with the device showing `code` (scanned or pasted).
+  /// Pair with the device showing `code`: its six digits (typed in; its
+  /// user confirms) or its QR code (scanned).
   Future<DeviceInfo> pair({required String code}) =>
       RustLib.instance.api.crateApiNudgeNudgeAppPair(that: this, code: code);
 
@@ -3007,9 +3035,12 @@ class NudgeAppImpl extends RustOpaque implements NudgeApp {
   void setScreenLocked({required bool locked}) => RustLib.instance.api
       .crateApiNudgeNudgeAppSetScreenLocked(that: this, locked: locked);
 
-  /// Show a pairing code: returns the text for the QR code. It works once
-  /// and expires after five minutes (`AppEvent::PairingClosed`).
-  String startPairing() =>
+  /// Show a pairing code: the text for the QR code, and six digits to
+  /// type in on the other device instead (this device's user then
+  /// confirms, `AppEvent::PairAsked` with no code). It works once and
+  /// expires after five minutes or five wrong tries
+  /// (`AppEvent::PairingClosed`).
+  ShownCode startPairing() =>
       RustLib.instance.api.crateApiNudgeNudgeAppStartPairing(that: this);
 
   /// Share with browsers, for people without Nudge: returns the link for

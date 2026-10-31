@@ -8,14 +8,22 @@
 //! network jitter into the default output device (WASAPI, shared mode;
 //! Windows converts the rate if the device runs at another).
 //!
+//! When the phone plays to headphones it keeps its sound (`set_stays`):
+//! they're often the same pair as this PC's, which plays one device at a
+//! time, and muting the phone would mute them (Bluetooth volume is the
+//! headphones' own).
+//!
 //! The choice is remembered with the window's other settings (`super::settings`).
 
 use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use nudge_core::input::{AUDIO_CHANNELS, AUDIO_RATE, Input};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::CloseHandle;
+
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -40,6 +48,21 @@ pub(super) fn set_wanted(on: bool) {
     super::settings::change(|s| s.audio = on);
     log::info!("mirror: phone audio {}", if on { "on this PC" } else { "on the phone" });
     super::control::send_input(Input::Audio(on));
+}
+
+/// The phone's sound plays on its headphones (their name), so it stays
+/// there (`Input::AudioStays`); empty: it comes here.
+static STAYS: Mutex<String> = Mutex::new(String::new());
+
+/// From the session task.
+pub(super) fn set_stays(name: String) {
+    *STAYS.lock().unwrap_or_else(|e| e.into_inner()) = name;
+}
+
+/// The headphones the phone's sound stays on, if it does.
+pub(super) fn stays() -> Option<String> {
+    let name = STAYS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    (!name.is_empty()).then_some(name)
 }
 
 /// Plays PCM handed to it, on a thread of its own; stops when dropped.
@@ -107,7 +130,13 @@ fn play(from: &Receiver<Vec<u8>>, buffered: &mut VecDeque<u8>) -> windows::core:
         let render: IAudioRenderClient = client.GetService()?;
         let size = client.GetBufferSize()?;
         client.Start()?;
-        log::info!("mirror audio: playing ({} ms device buffer)", size as usize * 1000 / AUDIO_RATE as usize);
+        // Which device: Bluetooth headphones may be busy with the phone itself.
+        let name = device
+            .OpenPropertyStore(STGM_READ)
+            .and_then(|p| p.GetValue(&PKEY_Device_FriendlyName))
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        log::info!("mirror audio: playing on {name} ({} ms device buffer)", size as usize * 1000 / AUDIO_RATE as usize);
 
         let mut playing = false;
         let mut stats = (Instant::now(), 0u32, 0u32); // (since, underruns, trims)

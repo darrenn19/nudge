@@ -1243,7 +1243,8 @@ class _PairingSheetState extends State<_PairingSheet> {
   }
 }
 
-/// "Darren's S24 wants to pair": check the code, then pair or decline.
+/// "Darren's S24 wants to pair": check the code, then pair or decline. Or,
+/// when it typed in this device's code: "Pair with Darren's S24?".
 class _PairQuestionSheet extends StatefulWidget {
   const _PairQuestionSheet({required this.controller, required this.ask});
 
@@ -1287,21 +1288,26 @@ class _PairQuestionSheetState extends State<_PairQuestionSheet> {
   @override
   Widget build(BuildContext context) {
     final a = widget.ask;
+    final typed = a.code.isEmpty;
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 18, 20, 18),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           Text(
-            '${a.deviceName} wants to pair',
+            typed ? 'Pair with ${a.deviceName}?' : '${a.deviceName} wants to pair',
             textAlign: TextAlign.center,
             style: Fonts.title.copyWith(fontSize: 20),
           ),
-          const SizedBox(height: 18),
-          _Code(a.code),
+          if (!typed) ...[
+            const SizedBox(height: 18),
+            _Code(a.code),
+          ],
           const SizedBox(height: 14),
           Text(
-            'Pair only if ${a.deviceName} shows the same code.',
+            typed
+                ? '${a.deviceName} entered your pairing code. Pair only if that was you.'
+                : 'Pair only if ${a.deviceName} shows the same code.',
             textAlign: TextAlign.center,
             style: Fonts.body,
           ),
