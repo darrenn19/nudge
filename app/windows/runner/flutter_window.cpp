@@ -15,6 +15,36 @@
 #include "packaged.h"
 #include "utils.h"
 
+namespace {
+
+std::wstring Utf16FromUtf8(const std::string& text) {
+  if (text.empty()) return {};
+  int length = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                   nullptr, 0);
+  std::wstring out(length, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), length);
+  return out;
+}
+
+// The whole of a file, if it can be read and isn't too big for an image.
+bool ReadWholeFile(const std::wstring& path, std::vector<uint8_t>* out) {
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return false;
+  LARGE_INTEGER size{};
+  bool ok = GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart <= (48ll << 20);
+  if (ok) {
+    out->resize(static_cast<size_t>(size.QuadPart));
+    DWORD read = 0;
+    ok = ReadFile(file, out->data(), static_cast<DWORD>(out->size()), &read, nullptr) &&
+         read == out->size();
+  }
+  CloseHandle(file);
+  return ok;
+}
+
+}  // namespace
+
 FlutterWindow::FlutterWindow(const flutter::DartProject& project, bool hidden)
     : project_(project), hidden_(hidden) {}
 
@@ -49,18 +79,29 @@ bool FlutterWindow::OnCreate() {
   clipboard_->SetMethodCallHandler(
       [this](const flutter::MethodCall<flutter::EncodableValue>& call,
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
-        if (call.method_name() != "setImage") {
+        std::vector<uint8_t> image;
+        if (call.method_name() == "setImageFile") {
+          // Read here rather than in Dart: one copy fewer of a big photo.
+          const auto* path = std::get_if<std::string>(call.arguments());
+          if (!path || !ReadWholeFile(Utf16FromUtf8(*path), &image)) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+        } else if (call.method_name() == "setImage") {
+          const auto* bytes = std::get_if<std::vector<uint8_t>>(call.arguments());
+          if (!bytes) {
+            result->Error("bad_args", "expected image bytes");
+            return;
+          }
+          image = *bytes;
+        } else {
           result->NotImplemented();
-          return;
-        }
-        const auto* bytes = std::get_if<std::vector<uint8_t>>(call.arguments());
-        if (!bytes) {
-          result->Error("bad_args", "expected image bytes");
           return;
         }
         // Not sent straight back when the clipboard reports the change.
         ignore_copies_until_ = GetTickCount64() + 1000;
-        result->Success(flutter::EncodableValue(WriteClipboardImage(GetHandle(), *bytes)));
+        result->Success(
+            flutter::EncodableValue(OfferClipboardImage(GetHandle(), std::move(image))));
       });
 
   // Locking and unlocking (Win+L), even with the window hidden.
@@ -153,6 +194,13 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       break;
     case WM_CLIPBOARDUPDATE:
       ReportCopy();
+      return 0;
+    // An image from another device, promised to the clipboard, being pasted
+    // (or Nudge closing, or the clipboard moving on).
+    case WM_RENDERFORMAT:
+    case WM_RENDERALLFORMATS:
+    case WM_DESTROYCLIPBOARD:
+      HandleClipboardRender(hwnd, message, wparam);
       return 0;
     case WM_WTSSESSION_CHANGE:
       if (session_ && (wparam == WTS_SESSION_LOCK || wparam == WTS_SESSION_UNLOCK)) {

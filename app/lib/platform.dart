@@ -264,12 +264,24 @@ Future<void> setLatestTileWhileLocked(bool on) async {
 
 /// Android: what instant clipboard (phone to other devices, with Nudge in
 /// the background) still needs. See ClipWatch.kt.
-typedef InstantClipboard = ({bool overlay, bool logs, bool running});
+/// [accessibility]: Nudge's Accessibility switch, which notices copies with
+/// no further questions; [logs]: the older way (asks after every restart).
+typedef InstantClipboard = ({bool overlay, bool accessibility, bool logs, bool running});
 
 Future<InstantClipboard?> instantClipboard() async {
   if (!Platform.isAndroid) return null;
   final m = await _channel.invokeMapMethod<String, bool>('instantClipboard') ?? const {};
-  return (overlay: m['overlay'] ?? false, logs: m['logs'] ?? false, running: m['running'] ?? false);
+  return (
+    overlay: m['overlay'] ?? false,
+    accessibility: m['accessibility'] ?? false,
+    logs: m['logs'] ?? false,
+    running: m['running'] ?? false,
+  );
+}
+
+/// Android: Accessibility settings, with Nudge's entry highlighted.
+Future<void> openAccessibilitySettings() async {
+  if (Platform.isAndroid) await _channel.invokeMethod('openAccessibilitySettings');
 }
 
 /// Android: the "Appear on top" setting for Nudge.
@@ -460,11 +472,13 @@ void listenForCopies(void Function(String text) onCopy, {void Function(Uint8List
   });
 }
 
-/// Windows: put an image (PNG, JPEG...) from another device on the
-/// clipboard. Android does it natively (ClipSync.setImage).
-Future<bool> setClipboardImage(Uint8List image) async {
+/// Windows: put an image file (PNG, JPEG...) from another device on the
+/// clipboard. Instant: the window reads the file and promises the formats,
+/// made only when something pastes. Android does it natively
+/// (ClipSync.setImage).
+Future<bool> setClipboardImage(String path) async {
   if (!Platform.isWindows) return false;
-  return await _clipboard.invokeMethod<bool>('setImage', image) ?? false;
+  return await _clipboard.invokeMethod<bool>('setImageFile', path) ?? false;
 }
 
 /// A cable from this phone to a computer, as Android sees it.
@@ -516,7 +530,8 @@ Future<void> watchUsbCable() async {
   }
 
   _onAndroid('usbCable', (state) => usbCable.value = read(state));
-  _readUsbCable = () async => usbCable.value = read(await _channel.invokeMethod<Object?>('usbCable'));
+  _readUsbCable = () async =>
+      usbCable.value = read(await _channel.invokeMethod<Object?>('usbCable'));
   await _readUsbCable!();
 }
 

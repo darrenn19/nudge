@@ -861,7 +861,7 @@ class NudgeController extends ChangeNotifier {
   Future<void> _clipboardImageArrived(String deviceId, String path) async {
     if (!Platform.isAndroid) {
       try {
-        await setClipboardImage(await File(path).readAsBytes());
+        await setClipboardImage(path);
       } catch (_) {
         return;
       }

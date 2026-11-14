@@ -11,6 +11,7 @@
 mod audio;
 mod chrome;
 mod control;
+mod game;
 mod settings;
 mod touchpad;
 mod video;
@@ -127,6 +128,10 @@ pub(crate) fn show(mut session: Session, title: String) {
                                 log::info!("mirror audio: stays on the phone, on its {name}");
                             }
                             audio::set_stays(name);
+                        }
+                        (input::STREAM, Some(Input::App { id, name })) => {
+                            control::set_app(id, name);
+                            woken.signal();
                         }
                         (input::STREAM, Some(Input::Resuming)) => {
                             log::info!("mirror: phone unlocked; waiting for it to allow sharing again");

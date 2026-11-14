@@ -185,33 +185,119 @@ std::vector<uint8_t> ReadClipboardImagePng() {
   return dib ? DibToPng(dib) : std::vector<uint8_t>{};
 }
 
-bool WriteClipboardImage(HWND owner, const std::vector<uint8_t>& image) {
-  if (image.empty() || image.size() > kMaxImage || !StartGdiplus()) return false;
-  IStream* stream = SHCreateMemStream(image.data(), static_cast<UINT>(image.size()));
-  if (!stream) return false;
-  bool ok = false;
+namespace {
+
+// The image on offer: the clipboard holds promises of its formats, made
+// real only when an app asks (see OfferClipboardImage).
+std::vector<uint8_t> offered;
+bool offered_png = false;
+
+bool IsPng(const std::vector<uint8_t>& image) {
+  static const uint8_t kSignature[] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+  return image.size() > sizeof(kSignature) &&
+         memcmp(image.data(), kSignature, sizeof(kSignature)) == 0;
+}
+
+// One format of the offered image, in memory the clipboard can own.
+HGLOBAL Render(UINT format) {
+  if (offered.empty() || !StartGdiplus()) return nullptr;
+  if (format == PngFormat() && offered_png) return ToGlobal(offered.data(), offered.size());
+  IStream* stream = SHCreateMemStream(offered.data(), static_cast<UINT>(offered.size()));
+  if (!stream) return nullptr;
+  HGLOBAL out = nullptr;
   {
     Gdiplus::Bitmap bitmap(stream);
     if (bitmap.GetLastStatus() == Gdiplus::Ok) {
-      HGLOBAL dib = ToDib(bitmap);
-      std::vector<uint8_t> png = EncodePng(bitmap);
-      HGLOBAL png_global = png.empty() ? nullptr : ToGlobal(png.data(), png.size());
-      bool opened = false;
-      for (int i = 0; i < 5 && !opened; i++) {
-        opened = OpenClipboard(owner);
-        if (!opened) Sleep(20);
+      if (format == CF_DIB) {
+        out = ToDib(bitmap);
+      } else if (format == PngFormat()) {
+        std::vector<uint8_t> png = EncodePng(bitmap);
+        if (!png.empty()) out = ToGlobal(png.data(), png.size());
       }
-      if (opened && dib) {
-        EmptyClipboard();
-        ok = SetClipboardData(CF_DIB, dib) != nullptr;
-        if (ok) dib = nullptr;  // the clipboard owns it now
-        if (png_global && SetClipboardData(PngFormat(), png_global)) png_global = nullptr;
-      }
-      if (opened) CloseClipboard();
-      if (dib) GlobalFree(dib);
-      if (png_global) GlobalFree(png_global);
     }
   }
   stream->Release();
+  return out;
+}
+
+}  // namespace
+
+bool OfferClipboardImage(HWND owner, std::vector<uint8_t> image) {
+  if (image.empty() || image.size() > kMaxImage || !StartGdiplus()) return false;
+  // Only reading the header (a millisecond or two): is it a picture GDI+
+  // can draw at all?
+  IStream* stream = SHCreateMemStream(image.data(), static_cast<UINT>(image.size()));
+  if (!stream) return false;
+  bool readable;
+  {
+    Gdiplus::Bitmap bitmap(stream);
+    readable = bitmap.GetLastStatus() == Gdiplus::Ok && bitmap.GetWidth() > 0;
+  }
+  stream->Release();
+  if (!readable) return false;
+
+  bool opened = false;
+  for (int i = 0; i < 5 && !opened; i++) {
+    opened = OpenClipboard(owner);
+    if (!opened) Sleep(20);
+  }
+  if (!opened) return false;
+  EmptyClipboard();  // frees the last offer (WM_DESTROYCLIPBOARD)
+  offered = std::move(image);
+  offered_png = IsPng(offered);
+  // A PNG that came as PNG is there at once: copying it costs nothing.
+  // Everything else is a promise, kept when an app pastes: decoding a photo
+  // to a bitmap takes ~100 ms, and making a PNG of it ~700 ms (measured:
+  // 4000x3000 JPEG from a Galaxy S24), all of it wasted if it's never
+  // pasted.
+  HGLOBAL png = offered_png ? Render(PngFormat()) : nullptr;
+  // A promise has no data, so success shows only in the last error.
+  SetLastError(ERROR_SUCCESS);
+  SetClipboardData(CF_DIB, nullptr);
+  bool ok = GetLastError() == ERROR_SUCCESS;
+  if (png) {
+    if (SetClipboardData(PngFormat(), png)) {
+      png = nullptr;
+    }
+  } else {
+    SetClipboardData(PngFormat(), nullptr);
+  }
+  CloseClipboard();
+  if (png) GlobalFree(png);
   return ok;
+}
+
+bool HandleClipboardRender(HWND owner, UINT message, WPARAM wparam) {
+  switch (message) {
+    // An app is pasting a format still only promised: the clipboard is
+    // open for us already.
+    case WM_RENDERFORMAT: {
+      UINT format = static_cast<UINT>(wparam);
+      if (format != CF_DIB && format != PngFormat()) return true;
+      if (HGLOBAL data = Render(format)) {
+        if (!SetClipboardData(format, data)) GlobalFree(data);
+      }
+      return true;
+    }
+    // Nudge is closing while it still owns the clipboard: keep the promises
+    // now, so the image stays pasteable.
+    case WM_RENDERALLFORMATS: {
+      if (!OpenClipboard(owner)) return true;
+      if (GetClipboardOwner() == owner) {
+        for (UINT format : {static_cast<UINT>(CF_DIB), PngFormat()}) {
+          if (HGLOBAL data = Render(format)) {
+            if (!SetClipboardData(format, data)) GlobalFree(data);
+          }
+        }
+      }
+      CloseClipboard();
+      return true;
+    }
+    // Something else is on the clipboard now: let the image go.
+    case WM_DESTROYCLIPBOARD:
+      offered.clear();
+      offered.shrink_to_fit();
+      return true;
+  }
+  return false;
 }

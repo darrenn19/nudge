@@ -15,7 +15,13 @@
 std::vector<uint8_t> ReadClipboardImagePng();
 
 // Put an image (PNG, JPEG, GIF, BMP...) on the clipboard, replacing what's
-// there. Returns whether it worked.
-bool WriteClipboardImage(HWND owner, const std::vector<uint8_t>& image);
+// there, at once: the bitmap (and PNG, unless it came as PNG) are made only
+// when an app pastes (delayed rendering, through [owner]'s messages).
+// Returns whether it worked.
+bool OfferClipboardImage(HWND owner, std::vector<uint8_t> image);
+
+// [owner]'s WM_RENDERFORMAT, WM_RENDERALLFORMATS and WM_DESTROYCLIPBOARD.
+// Returns whether the message was one of those (handled: return 0).
+bool HandleClipboardRender(HWND owner, UINT message, WPARAM wparam);
 
 #endif  // RUNNER_CLIPBOARD_IMAGE_H_

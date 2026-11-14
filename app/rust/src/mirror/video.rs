@@ -63,6 +63,7 @@ const MENU_FULLSCREEN: usize = 0x10;
 /// "Game mode": keys work the phone game's joystick (`super::control`).
 const MENU_GAME: usize = 0x20;
 const VK_F2: usize = 0x71;
+const VK_F3: usize = 0x72;
 const VK_ESCAPE: usize = 0x1B;
 const VK_RETURN: usize = 0x0D;
 const VK_F11: usize = 0x7A;
@@ -205,6 +206,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 },
                 VK_F11 => toggle_fullscreen(hwnd),
                 VK_F2 => super::control::toggle_game(),
+                VK_F3 => super::control::toggle_editor(),
                 _ => {}
             }
             LRESULT(0)
@@ -407,6 +409,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const MENU_ON_TOP: usize = 0x30;
 const MENU_AUDIO: usize = 0x40;
 const MENU_STOP: usize = 0x50;
+const MENU_EDIT_GAME: usize = 0x60;
+const MENU_SHOW_KEYS: usize = 0x70;
 
 /// "...": the window's settings.
 fn more_menu(hwnd: HWND) {
@@ -415,7 +419,14 @@ fn more_menu(hwnd: HWND) {
         let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
         let on_top = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0;
         let audio = super::audio::wanted();
-        let _ = AppendMenuW(menu, MF_STRING | check(super::control::game()), MENU_GAME, w!("Game mode\tF2"));
+        let game = super::control::game();
+        let _ = AppendMenuW(menu, MF_STRING | check(game), MENU_GAME, w!("Game mode\tF2"));
+        let editing = super::control::editing();
+        let _ = AppendMenuW(menu, MF_STRING | check(editing), MENU_EDIT_GAME, w!("Edit game controls\tF3"));
+        let shown = !super::settings::get().hide_keys;
+        let grey = if game { MF_ENABLED } else { MF_GRAYED };
+        let _ = AppendMenuW(menu, MF_STRING | check(shown) | grey, MENU_SHOW_KEYS, w!("Show game controls"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, MENU_FULLSCREEN, w!("Full screen\tF11"));
         let _ = AppendMenuW(menu, MF_STRING | check(on_top), MENU_ON_TOP, w!("Keep on top"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -438,6 +449,8 @@ fn more_menu(hwnd: HWND) {
         let _ = DestroyMenu(menu);
         match chosen.0 as usize {
             MENU_GAME => super::control::toggle_game(),
+            MENU_EDIT_GAME => super::control::toggle_editor(),
+            MENU_SHOW_KEYS => super::settings::change(|s| s.hide_keys = shown),
             MENU_FULLSCREEN => toggle_fullscreen(hwnd),
             MENU_ON_TOP => {
                 let z = if on_top { HWND_NOTOPMOST } else { HWND_TOPMOST };
@@ -735,10 +748,20 @@ impl Decoder {
     }
 }
 
+/// A decoded frame's texture and its slice in it.
+fn sample_texture(sample: &IMFSample) -> Result<(ID3D11Texture2D, u32)> {
+    unsafe {
+        let dxgi: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
+        let mut texture: Option<ID3D11Texture2D> = None;
+        dxgi.GetResource(&ID3D11Texture2D::IID, &mut texture as *mut _ as *mut *mut c_void)?;
+        let texture = texture.ok_or_else(|| Error::new(E_FAIL, "a frame without a texture"))?;
+        Ok((texture, dxgi.GetSubresourceIndex()?))
+    }
+}
+
 pub struct Video {
     device: ID3D11Device,
-    /// Kept with the device it belongs to.
-    _context: ID3D11DeviceContext,
+    context: ID3D11DeviceContext,
     vdevice: ID3D11VideoDevice,
     vcontext: ID3D11VideoContext1,
     manager: IMFDXGIDeviceManager,
@@ -748,8 +771,11 @@ pub struct Video {
     fitted_to: Option<(i32, i32)>,
     processor: Option<((u32, u32), ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)>,
     decoder: Option<Decoder>,
-    /// The picture last shown, to draw again when only the bar changed.
-    last: Option<IMFSample>,
+    /// A copy of the picture last shown (one frame's texture, and the coded
+    /// size it was decoded at), to draw again when only the bar or the game
+    /// controls changed. Not the decoder's own sample: it reuses that memory
+    /// for later frames, and drawing it again showed static.
+    kept: Option<(ID3D11Texture2D, (u32, u32))>,
 }
 
 impl Video {
@@ -796,13 +822,13 @@ impl Video {
                 vdevice: device.cast()?,
                 vcontext: context.cast()?,
                 device,
-                _context: context,
+                context,
                 manager,
                 window: None,
                 fitted_to: None,
                 processor: None,
                 decoder: None,
-                last: None,
+                kept: None,
             };
             v.decoder = Some(Decoder::new(false, &v.manager)?);
             let (w, h) = fitted(None, 1056, 2304, 0.96);
@@ -858,15 +884,10 @@ impl Video {
     /// Converts and scales a decoded frame into `target`, fitted inside `area`.
     /// `top`: the picture goes below this many rows (the bar). Returns
     /// where it went.
-    fn blit(&mut self, sample: &IMFSample, target: &ID3D11Texture2D, target_size: (u32, u32), top: i32) -> Result<RECT> {
+    fn blit(&mut self, texture: &ID3D11Texture2D, index: u32, target: &ID3D11Texture2D, target_size: (u32, u32), top: i32) -> Result<RECT> {
         let info = self.stream_info().ok_or_else(|| Error::new(E_FAIL, "no stream info"))?;
         let (enumerator, vp) = self.processor(info.coded)?;
         unsafe {
-            let dxgi: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
-            let mut texture: Option<ID3D11Texture2D> = None;
-            dxgi.GetResource(&ID3D11Texture2D::IID, &mut texture as *mut _ as *mut *mut c_void)?;
-            let texture = texture.unwrap();
-            let index = dxgi.GetSubresourceIndex()?;
 
             let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
@@ -876,7 +897,7 @@ impl Video {
                 },
             };
             let mut input = None;
-            self.vdevice.CreateVideoProcessorInputView(&texture, &enumerator, &in_desc, Some(&mut input))?;
+            self.vdevice.CreateVideoProcessorInputView(texture, &enumerator, &in_desc, Some(&mut input))?;
             let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
@@ -991,8 +1012,47 @@ impl Video {
             // the window the picture's shape.
             self.fit_window(hwnd, picture);
         }
-        self.last = Some(sample.clone());
-        self.draw(Some(sample))
+        let (texture, index) = sample_texture(sample)?;
+        let shown = self.draw(Some((&texture, index)))?;
+        if shown {
+            self.keep(&texture, index, info.coded);
+        }
+        Ok(shown)
+    }
+
+    /// Copies the frame just shown into `kept` (on the GPU, after it was
+    /// presented: it delays nothing).
+    fn keep(&mut self, texture: &ID3D11Texture2D, index: u32, coded: (u32, u32)) {
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            let fits = self.kept.as_ref().is_some_and(|(k, _)| {
+                let mut d = D3D11_TEXTURE2D_DESC::default();
+                k.GetDesc(&mut d);
+                (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format)
+            });
+            if !fits {
+                let one = D3D11_TEXTURE2D_DESC {
+                    ArraySize: 1,
+                    MipLevels: 1,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                    ..desc
+                };
+                let mut made = None;
+                if let Err(e) = self.device.CreateTexture2D(&one, None, Some(&mut made)) {
+                    log::warn!("mirror: no copy of the picture for redrawing: {e}");
+                    self.kept = None;
+                    return;
+                }
+                self.kept = made.map(|k| (k, coded));
+            }
+            if let Some((k, size)) = &mut self.kept {
+                *size = coded;
+                self.context.CopySubresourceRegion(&*k, 0, 0, 0, 0, texture, index, None);
+            }
+        }
     }
 
     /// Draws the last picture again with the bar as it is now (hover,
@@ -1002,11 +1062,13 @@ impl Video {
         if unsafe { IsIconic(hwnd).as_bool() } {
             return Ok(false);
         }
-        let last = self.last.clone();
-        self.draw(last.as_ref())
+        // The copy, if it's of the stream as it is now.
+        let coded = self.stream_info().map(|i| i.coded);
+        let kept = self.kept.clone().filter(|(_, size)| Some(*size) == coded);
+        self.draw(kept.as_ref().map(|(k, _)| (k, 0)))
     }
 
-    fn draw(&mut self, sample: Option<&IMFSample>) -> Result<bool> {
+    fn draw(&mut self, picture: Option<(&ID3D11Texture2D, u32)>) -> Result<bool> {
         let Some((hwnd, swapchain, _)) = self.window.clone() else { return Ok(true) };
         unsafe {
             let mut client = RECT::default();
@@ -1019,9 +1081,9 @@ impl Video {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             back.GetDesc(&mut desc);
             let top = super::chrome::height(hwnd);
-            let have_picture = sample.is_some() && self.stream_info().is_some();
-            if let Some(s) = sample.filter(|_| have_picture) {
-                self.blit(s, &back, (desc.Width, desc.Height), top)?;
+            let have_picture = picture.is_some() && self.stream_info().is_some();
+            if let Some((texture, index)) = picture.filter(|_| have_picture) {
+                self.blit(texture, index, &back, (desc.Width, desc.Height), top)?;
             }
             let mut title = [0u16; 256];
             let n = GetWindowTextW(hwnd, &mut title).max(0) as usize;

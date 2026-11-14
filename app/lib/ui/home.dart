@@ -141,10 +141,7 @@ class _HomeScreenState extends State<HomeScreen> {
   /// Paired devices, then open browser pages. Unpaired devices nearby
   /// aren't here (any Nudge on the network would show up): they're on the
   /// pairing screen.
-  List<DeviceInfo> get _targets => [
-    ...controller.pairedDevices,
-    ...controller.browserDevices,
-  ];
+  List<DeviceInfo> get _targets => [...controller.pairedDevices, ...controller.browserDevices];
 
   DeviceInfo? get _focus {
     for (final d in _targets) {
@@ -175,14 +172,14 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _moving = false;
 
   /// Show page [i]. With [byUser], the device there becomes current.
-  Future<void> _moveTo(int i, {required bool byUser, int ms = 420}) async {
+  Future<void> _moveTo(int i, {required bool byUser, int ms = 520}) async {
     if (!_pages.hasClients) return;
     _moving = true;
     try {
       await _pages.animateToPage(
         i,
         duration: Duration(milliseconds: ms),
-        curve: Curves.easeOutCubic,
+        curve: Motion.settle,
       );
     } finally {
       _moving = false;
@@ -205,13 +202,13 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _goTo(String deviceId) {
     final i = _targets.indexWhere((d) => d.id == deviceId);
-    if (i >= 0) _moveTo(i, byUser: false, ms: 450);
+    if (i >= 0) _moveTo(i, byUser: false, ms: 560);
   }
 
   void _step(int by) {
     if (!_pages.hasClients) return;
     final next = ((_pages.page ?? 0).round() + by).clamp(0, _targets.length);
-    _moveTo(next, byUser: true, ms: 380);
+    _moveTo(next, byUser: true, ms: 480);
   }
 
   Future<void> _openPairing() async {
@@ -219,7 +216,7 @@ class _HomeScreenState extends State<HomeScreen> {
       nudgeRoute((_) => PairScreen(controller: controller, pairNearby: _askNearby)),
     );
     if (device != null && mounted) {
-      showToast(context, 'Paired with ${device.name}');
+      // The pairing screen already showed "Paired".
       _focusId = device.id;
       controller.setCurrent(device);
       WidgetsBinding.instance.addPostFrameCallback((_) => _goTo(device.id));
@@ -394,8 +391,7 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         if (instant != null)
           MenuItem(
-            label:
-                'Instant clipboard: ${instant.overlay && instant.logs && instant.running ? 'On' : 'Set up'}',
+            label: 'Instant clipboard: ${instant.running ? 'On' : 'Set up'}',
             icon: CupertinoIcons.doc_on_clipboard,
             onTap: () => unawaited(_setUpInstantClipboard()),
           ),
@@ -503,23 +499,25 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   /// Android: what copying on the phone sending at once (Nudge in the
-  /// background) needs. Android doesn't allow it normally, so two
-  /// permissions: one a switch, one only grantable from a computer, once.
+  /// background) needs. Android doesn't allow it normally, so two switches,
+  /// each set once: "Appear on top" (to read the clipboard for a split
+  /// second) and Nudge's Accessibility switch (to notice the copy). The
+  /// older way, the system log, needs a computer and asks again after every
+  /// restart: offered only while the Accessibility switch is off.
   Future<void> _setUpInstantClipboard() async {
     final s = await instantClipboard();
     if (s == null || !mounted) return;
-    final on = s.overlay && s.logs && s.running;
+    final on = s.running;
     IconData mark(bool done) => done ? CupertinoIcons.checkmark_circle_fill : CupertinoIcons.circle;
     await showMenuSheet(
       context,
       title: 'Instant clipboard',
       subtitle: on
-          ? 'On: whatever you copy goes straight to your devices that share the clipboard, '
-                'with Nudge in the background. Text only; images and private text '
-                '(like passwords) stay here.'
-          : 'Android only lets the app on screen read the clipboard. Nudge gets around it '
-                'by noticing copies in the system log, then taking focus for a split second '
-                'with an invisible window to read them.',
+          ? 'On: text and images you copy go straight to your devices that share the clipboard, '
+                'with Nudge in the background. Private text (like passwords) stays here.'
+          : 'Android only lets the app on screen read the clipboard. Nudge notices when you '
+                'tap Copy, then takes focus for a split second with an invisible window to read '
+                'it. Two switches, set once.',
       items: [
         MenuItem(
           label: '1. Allow "Appear on top"',
@@ -527,32 +525,41 @@ class _HomeScreenState extends State<HomeScreen> {
           onTap: () => unawaited(openOverlaySettings()),
         ),
         MenuItem(
-          label: s.logs ? '2. Log permission: granted' : '2. Copy the command for a computer',
-          icon: mark(s.logs),
-          onTap: s.logs
-              ? null
-              : () async {
-                  await Clipboard.setData(const ClipboardData(text: instantClipboardCommand));
-                  if (mounted) {
-                    showToast(
-                      context,
-                      'Copied. With the phone plugged into a computer (USB debugging on), '
-                      'run it there once',
-                    );
-                  }
-                },
+          label: s.accessibility ? '2. Accessibility: on' : '2. Turn on Nudge in Accessibility',
+          icon: mark(s.accessibility),
+          onTap: s.accessibility ? null : () => unawaited(openAccessibilitySettings()),
         ),
-        if (s.overlay && s.logs)
+        if (!s.accessibility) ...[
           MenuItem(
-            label: s.running ? '3. Log access: allowed' : '3. Allow log access',
-            icon: mark(s.running),
-            onTap: s.running
+            label: s.logs
+                ? 'Or: log permission granted (asks after restarts)'
+                : 'Or: copy the log command for a computer',
+            icon: mark(s.logs),
+            onTap: s.logs
                 ? null
-                : () {
-                    unawaited(startInstantClipboard());
-                    showToast(context, 'Tap "Allow" when Android asks about device logs');
+                : () async {
+                    await Clipboard.setData(const ClipboardData(text: instantClipboardCommand));
+                    if (mounted) {
+                      showToast(
+                        context,
+                        'Copied. With the phone plugged into a computer (USB debugging on), '
+                        'run it there once',
+                      );
+                    }
                   },
           ),
+          if (s.overlay && s.logs)
+            MenuItem(
+              label: s.running ? 'Log access: allowed' : 'Allow log access',
+              icon: mark(s.running),
+              onTap: s.running
+                  ? null
+                  : () {
+                      unawaited(startInstantClipboard());
+                      showToast(context, 'Tap "Allow" when Android asks about device logs');
+                    },
+            ),
+        ],
       ],
     );
   }
@@ -594,7 +601,11 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     answered.complete();
     if (problem != null && mounted) {
-      showToast(context, "Couldn't show ${d.name}'s screen: $problem", icon: CupertinoIcons.xmark_circle);
+      showToast(
+        context,
+        "Couldn't show ${d.name}'s screen: $problem",
+        icon: CupertinoIcons.xmark_circle,
+      );
     }
   }
 
@@ -669,7 +680,11 @@ class _HomeScreenState extends State<HomeScreen> {
           icon: CupertinoIcons.link,
           onTap: () {
             controller.disconnect(d);
-            showToast(context, '${d.name} disconnected. Reconnect it from Pair.', icon: CupertinoIcons.link);
+            showToast(
+              context,
+              '${d.name} disconnected. Reconnect it from Pair.',
+              icon: CupertinoIcons.link,
+            );
           },
           beside: MenuItem(
             label: 'Unpair',
@@ -836,6 +851,9 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                           child: PageView.builder(
                             controller: _pages,
+                            // Pages snap with a spring; the ends give a
+                            // little and bounce back, on every platform.
+                            physics: const PageScrollPhysics(parent: BouncingScrollPhysics()),
                             itemCount: targets.length + 1,
                             onPageChanged: (i) {
                               tapFeedback();
@@ -1191,7 +1209,7 @@ class _PairingSheetState extends State<_PairingSheet> {
         children: [
           Text('Pair with $name', style: Fonts.title.copyWith(fontSize: 20)),
           const SizedBox(height: 18),
-          _Code(_code),
+          CodeDigits(_code, height: 52),
           const SizedBox(height: 14),
           AnimatedSwitcher(
             duration: const Duration(milliseconds: 250),
@@ -1299,10 +1317,7 @@ class _PairQuestionSheetState extends State<_PairQuestionSheet> {
             textAlign: TextAlign.center,
             style: Fonts.title.copyWith(fontSize: 20),
           ),
-          if (!typed) ...[
-            const SizedBox(height: 18),
-            _Code(a.code),
-          ],
+          if (!typed) ...[const SizedBox(height: 18), CodeDigits(a.code, height: 52)],
           const SizedBox(height: 14),
           Text(
             typed
@@ -1324,35 +1339,6 @@ class _PairQuestionSheetState extends State<_PairQuestionSheet> {
             ],
           ),
         ],
-      ),
-    );
-  }
-}
-
-/// A pairing code, big and spaced, to compare at a glance.
-class _Code extends StatelessWidget {
-  const _Code(this.code);
-
-  final String code;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
-      decoration: BoxDecoration(
-        color: Palette.glass,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Palette.glassBorder),
-      ),
-      child: Text(
-        code,
-        style: const TextStyle(
-          color: Palette.text,
-          fontSize: 34,
-          fontWeight: FontWeight.w700,
-          letterSpacing: 4,
-          fontFeatures: [FontFeature.tabularFigures()],
-        ),
       ),
     );
   }
@@ -1727,7 +1713,8 @@ class _DevicePage extends StatefulWidget {
 }
 
 class _DevicePageState extends State<_DevicePage> with TickerProviderStateMixin {
-  late final _pop = AnimationController(vsync: this, duration: const Duration(milliseconds: 450));
+  /// A spring knock (see [Motion.kick]): rises to 1, settles back to 0.
+  late final _pop = AnimationController.unbounded(vsync: this);
   late final _shake = AnimationController(vsync: this, duration: const Duration(milliseconds: 500));
 
   /// The last finished transfer already shown; older results aren't news.
@@ -1751,7 +1738,7 @@ class _DevicePageState extends State<_DevicePage> with TickerProviderStateMixin 
       _shake.forward(from: 0);
       HapticFeedback.heavyImpact();
     } else {
-      _pop.forward(from: 0);
+      Motion.kick(_pop);
       tapFeedback();
     }
     _clear?.cancel();
@@ -1889,7 +1876,7 @@ class _DevicePageState extends State<_DevicePage> with TickerProviderStateMixin 
         AnimatedBuilder(
           animation: Listenable.merge([_pop, _shake]),
           builder: (context, child) {
-            final pop = 1 + 0.08 * math.sin(math.pi * _pop.value);
+            final pop = 1 + 0.07 * _pop.value;
             final shake = math.sin(_shake.value * math.pi * 6) * 10 * (1 - _shake.value);
             return Transform.translate(
               offset: Offset(shake, 0),
@@ -2102,8 +2089,8 @@ class _PageDots extends StatelessWidget {
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 9),
                   child: AnimatedContainer(
-                    duration: const Duration(milliseconds: 300),
-                    curve: Curves.easeOutCubic,
+                    duration: const Duration(milliseconds: 550),
+                    curve: Motion.lively,
                     width: i == index ? 18 : 6,
                     height: 6,
                     decoration: BoxDecoration(
@@ -2384,12 +2371,12 @@ class _Self extends StatefulWidget {
 }
 
 class _SelfState extends State<_Self> with SingleTickerProviderStateMixin {
-  late final _pop = AnimationController(vsync: this, duration: const Duration(milliseconds: 700));
+  late final _pop = AnimationController.unbounded(vsync: this);
 
   @override
   void didUpdateWidget(_Self old) {
     super.didUpdateWidget(old);
-    if (old.arrivals != widget.arrivals) _pop.forward(from: 0);
+    if (old.arrivals != widget.arrivals) Motion.kick(_pop, response: 0.5, damping: 0.4);
   }
 
   @override
@@ -2410,9 +2397,9 @@ class _SelfState extends State<_Self> with SingleTickerProviderStateMixin {
             animation: _pop,
             builder: (context, child) {
               final v = _pop.value;
-              final green = _pop.isAnimating ? math.sin(math.pi * v) : 0.0;
+              final green = v.clamp(0.0, 1.0);
               return Transform.scale(
-                scale: 1 + 0.18 * math.sin(math.pi * v),
+                scale: 1 + 0.16 * v,
                 child: Stack(
                   alignment: Alignment.center,
                   children: [
@@ -2520,7 +2507,9 @@ class _ActivityPillState extends State<_ActivityPill> {
     }
     if (key == _hidden) t = null;
     return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 350),
+      duration: const Duration(milliseconds: 480),
+      switchInCurve: Motion.settle,
+      switchOutCurve: Curves.easeIn,
       transitionBuilder: (child, a) => FadeTransition(
         opacity: a,
         child: SlideTransition(

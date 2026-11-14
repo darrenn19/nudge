@@ -333,6 +333,24 @@ pub extern "system" fn Java_io_github_darrenn19_nudge_Core_mirrorAudioStays<'l>(
     }
 }
 
+/// Tell the PC which app is in front (`app` its package, `name` its label):
+/// game controls there are kept per app.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_darrenn19_nudge_Core_mirrorApp<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: jlong,
+    app: JString<'l>,
+    name: JString<'l>,
+) {
+    let app: String = env.get_string(&app).map(Into::into).unwrap_or_default();
+    let name: String = env.get_string(&name).map(Into::into).unwrap_or_default();
+    let all = sessions().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = all.get(&(id as u64)) {
+        let _ = s.send_message(input::STREAM, Input::App { id: app, name }.encode());
+    }
+}
+
 /// Send 10 ms of this phone's sound (raw PCM, `input::AUDIO_STREAM`), for
 /// a PC that asked for it (`Input::Audio`). 0, or -1 once the session has
 /// ended. While the phone is locked the session drops it (paused).

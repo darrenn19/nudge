@@ -9,7 +9,8 @@
 //! the three window buttons Windows' own (snap layouts on maximize); Back
 //! and "..." are handled here.
 //!
-//! Also drawn here: the notice over the picture while the phone is locked.
+//! Also drawn here: the notice over the picture while the phone is locked,
+//! and game mode's controls over the picture (`super::control::overlay`).
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -202,6 +203,9 @@ struct Drawer {
     caption_icons: IDWriteTextFormat,
     notice: IDWriteTextFormat,
     notice_small: IDWriteTextFormat,
+    /// Game controls: a key's name on its circle, and the editor's banner.
+    key: IDWriteTextFormat,
+    hint: IDWriteTextFormat,
 }
 
 impl Drawer {
@@ -241,7 +245,12 @@ impl Drawer {
             let notice_small = format(w!("Segoe UI Variable Text"), 15.0, DWRITE_FONT_WEIGHT_NORMAL)?;
             notice_small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             notice_small.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
-            Ok(Self { dc, write, scale, title, icons, caption_icons, notice, notice_small })
+            let key = format(w!("Segoe UI Variable Text"), 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+            key.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let hint = format(w!("Segoe UI Variable Text"), 13.0, DWRITE_FONT_WEIGHT_NORMAL)?;
+            hint.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            hint.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            Ok(Self { dc, write, scale, title, icons, caption_icons, notice, notice_small, key, hint })
         }
     }
 }
@@ -330,6 +339,11 @@ unsafe fn paint(d: &Drawer, hwnd: HWND, bar: &Bar<'_>, s: f32) {
             }
         }
     };
+
+    // Game controls first: the bar goes over any circle reaching up to it.
+    if let Some(o) = super::control::overlay() {
+        unsafe { controls(d, &o, s, D2D_RECT_F { left: 0.0, top: h, right: w, bottom: client.bottom as f32 }) };
+    }
 
     if h > 0.0 {
         let fg = if bar.active { &theme.text } else { &theme.dim };
@@ -443,5 +457,88 @@ unsafe fn paint(d: &Drawer, hwnd: HWND, bar: &Bar<'_>, s: f32) {
         let line = |top: f32, bottom: f32| D2D_RECT_F { left: area.left + 24.0 * s, top, right: area.right - 24.0 * s, bottom };
         text(title, &d.notice, line(mid + 4.0 * s, mid + 64.0 * s), &theme.text);
         text(detail, &d.notice_small, line(mid + 64.0 * s, mid + 130.0 * s), &theme.dim);
+    }
+}
+
+const ACCENT: D2D1_COLOR_F = rgb(0x4C, 0xA3, 0xFF);
+
+const fn alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r: c.r, g: c.g, b: c.b, a }
+}
+
+/// Game mode's controls over the picture. Playing: a faint ring per
+/// control with its key on a small chip, brighter while held. Editing: the
+/// picture dimmed, the controls filled, the selected one outlined in
+/// white, and a banner saying what to do.
+unsafe fn controls(d: &Drawer, o: &super::control::Overlay, s: f32, area: D2D_RECT_F) {
+    let dc = &d.dc;
+    let brush = |c: D2D1_COLOR_F| unsafe { dc.CreateSolidColorBrush(&c, None) }.ok();
+    let text_width = |t: &[u16], format: &IDWriteTextFormat| -> f32 {
+        let Ok(layout) = (unsafe { d.write.CreateTextLayout(t, format, 1000.0, 100.0) }) else { return 0.0 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        if unsafe { layout.GetMetrics(&mut m) }.is_ok() { m.width } else { 0.0 }
+    };
+    let draw_text = |t: &[u16], format: &IDWriteTextFormat, r: D2D_RECT_F, c: D2D1_COLOR_F| {
+        if let Some(b) = brush(c) {
+            unsafe { dc.DrawText(t, format, &r, &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) };
+        }
+    };
+    unsafe {
+        if o.editing
+            && let Some(b) = brush(alpha(rgb(0, 0, 0), 0.4))
+        {
+            dc.FillRectangle(&area, &b);
+        }
+        for c in &o.circles {
+            let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: c.x, y: c.y }, radiusX: c.r, radiusY: c.r };
+            let color = ACCENT;
+            let label: Vec<u16> = c.label.encode_utf16().collect();
+            if o.editing {
+                if let Some(b) = brush(alpha(color, if c.selected { 0.5 } else { 0.3 })) {
+                    dc.FillEllipse(&e, &b);
+                }
+                let (edge, width) = if c.selected { (WHITE, 3.0 * s) } else { (alpha(color, 0.95), 2.0 * s) };
+                if let Some(b) = brush(edge) {
+                    dc.DrawEllipse(&e, &b, width, None);
+                }
+                let r = D2D_RECT_F { left: c.x - 60.0 * s, top: c.y - 12.0 * s, right: c.x + 60.0 * s, bottom: c.y + 12.0 * s };
+                draw_text(&label, &d.key, r, WHITE);
+                continue;
+            }
+            // Playing: faint, so the game shows through.
+            if c.held
+                && let Some(b) = brush(alpha(WHITE, 0.22))
+            {
+                dc.FillEllipse(&e, &b);
+            }
+            if let Some(b) = brush(alpha(WHITE, if c.held { 0.7 } else { 0.3 })) {
+                dc.DrawEllipse(&e, &b, 1.5 * s, None);
+            }
+            let chip_w = text_width(&label, &d.key) + 12.0 * s;
+            let chip_w = chip_w.max(22.0 * s);
+            let chip = D2D_RECT_F { left: c.x - chip_w / 2.0, top: c.y - 10.0 * s, right: c.x + chip_w / 2.0, bottom: c.y + 10.0 * s };
+            let rounded = D2D1_ROUNDED_RECT { rect: chip, radiusX: 5.0 * s, radiusY: 5.0 * s };
+            let bg = if c.held { alpha(color, 0.9) } else { alpha(rgb(0, 0, 0), 0.55) };
+            if let Some(b) = brush(bg) {
+                dc.FillRoundedRectangle(&rounded, &b);
+            }
+            draw_text(&label, &d.key, chip, alpha(WHITE, 0.95));
+        }
+        // The editor's banner, at the top of the picture's area.
+        if let Some((title, line)) = &o.hint {
+            let width = (area.right - area.left - 32.0 * s).min(620.0 * s).max(0.0);
+            let cx = (area.left + area.right) / 2.0;
+            let top = area.top + 12.0 * s;
+            let banner = D2D_RECT_F { left: cx - width / 2.0, top, right: cx + width / 2.0, bottom: top + 62.0 * s };
+            let rounded = D2D1_ROUNDED_RECT { rect: banner, radiusX: 8.0 * s, radiusY: 8.0 * s };
+            if let Some(b) = brush(alpha(rgb(0x1C, 0x1C, 0x1C), 0.88)) {
+                dc.FillRoundedRectangle(&rounded, &b);
+            }
+            let inner = |t: f32, b: f32| D2D_RECT_F { left: banner.left + 12.0 * s, top: top + t * s, right: banner.right - 12.0 * s, bottom: top + b * s };
+            let title: Vec<u16> = title.encode_utf16().collect();
+            let line: Vec<u16> = line.encode_utf16().collect();
+            draw_text(&title, &d.key, inner(6.0, 26.0), WHITE);
+            draw_text(&line, &d.hint, inner(24.0, 58.0), rgb(0xC8, 0xC8, 0xC8));
+        }
     }
 }

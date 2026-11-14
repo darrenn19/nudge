@@ -1,6 +1,7 @@
 //! The mirror window's settings (its "..." menu), kept between sessions in
 //! `%APPDATA%\Nudge\mirror-window.txt`, one `name=on|off` per line: game
-//! mode, full screen, keep on top, and where the phone's sound plays. Saved
+//! mode, full screen, keep on top, where the phone's sound plays, and whether
+//! game controls show while playing. Saved
 //! as soon as one changes; applied when a mirror window opens.
 
 use std::sync::Mutex;
@@ -12,6 +13,8 @@ pub(super) struct Settings {
     pub on_top: bool,
     /// The phone's sound plays on this PC.
     pub audio: bool,
+    /// Game mode's controls aren't drawn over the picture while playing.
+    pub hide_keys: bool,
 }
 
 static CURRENT: Mutex<Option<Settings>> = Mutex::new(None);
@@ -36,6 +39,7 @@ fn load() -> Settings {
             "fullscreen" => s.fullscreen = on,
             "on_top" => s.on_top = on,
             "audio" => s.audio = on,
+            "hide_keys" => s.hide_keys = on,
             _ => {}
         }
     }

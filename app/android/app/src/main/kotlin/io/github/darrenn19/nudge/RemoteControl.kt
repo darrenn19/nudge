@@ -58,7 +58,11 @@ class RemoteControl(
     private var told = 0
     private var asked = false
 
+    /** The app in front the PC was last told about ([Core.mirrorApp]). */
+    private var toldApp: ControlService.App? = null
+
     fun start() {
+        ControlService.watching = true
         thread(name = "nudge-control-in") {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
             try {
@@ -66,6 +70,7 @@ class RemoteControl(
             } catch (e: Exception) {
                 Log.w(TAG, "control: input stopped", e)
             }
+            ControlService.watching = false
             ControlService.instance?.release()
             Notifications.cancel(context, Notifications.CONTROL_SETUP_ID)
         }
@@ -82,6 +87,13 @@ class RemoteControl(
             val service = ControlService.instance
             if (m != null && told == 0) told = -1 // heard from the PC: it can be told now
             if (told != 0) status(service)
+            // The PC keeps game controls per app: it hears which is in front.
+            val app = service?.frontApp
+            if (told != 0 && app != null && app != toldApp) {
+                toldApp = app
+                Core.mirrorApp(session, app.id, app.name)
+                Log.i(TAG, "control: in front: ${app.name} (${app.id})")
+            }
             if (m == null) {
                 service?.liftIfQuiet(HOLD_TIMEOUT_MS)
                 continue

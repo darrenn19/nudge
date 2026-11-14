@@ -30,6 +30,7 @@
 //! | 11 Audio | u8 (1 on, 0 off): from the viewer: play the shared device's sound here. The shared device sends it on [`AUDIO_STREAM`] as raw PCM (48 kHz, stereo, 16-bit little-endian, 10 ms per frame, each a keyframe) |
 //! | 14 AudioStays | UTF-8 name, at most [`MAX_TEXT`] bytes: from the shared device, after `Audio`: its sound plays on headphones there (named), so it stays there and isn't sent; empty: it's sent again |
 //! | 8 Mode | flags u8 (1 = game mode): the viewer's mode; the shared device trades picture size for latency in game mode |
+//! | 15 App | UTF-8 app ID, a 0 byte, UTF-8 name (at most [`MAX_TEXT`] bytes in all): from the shared device: the app in front now (Android: its package and label). The viewer keeps game controls per app |
 //!
 //! Keys with mods: Ctrl+Backspace / Ctrl+Delete delete a word, Ctrl+Left /
 //! Right move by a word, Shift with a move selects, Home / End go to the
@@ -74,6 +75,7 @@ const AUDIO: u8 = 11;
 const RESUMING: u8 = 12;
 const VIEW: u8 = 13;
 const AUDIO_STAYS: u8 = 14;
+const APP: u8 = 15;
 
 /// `Mode` flag: game mode is on.
 pub const GAME: u8 = 1;
@@ -196,11 +198,20 @@ pub enum Input {
     /// The viewer's mode (`GAME`): sent when it changes. Older shared
     /// devices ignore it.
     Mode(u8),
+    /// From the shared device: the app in front now, by its ID (Android:
+    /// the package, e.g. `com.ea.gp.fifamobile`) and the name its user
+    /// knows it by. Sent when it changes; older viewers ignore it.
+    App { id: String, name: String },
 }
 
 /// `t`, cut to at most [`MAX_TEXT`] bytes on a character.
 fn cut(t: &str) -> &str {
-    let mut end = t.len().min(MAX_TEXT);
+    cut_to(t, MAX_TEXT)
+}
+
+/// `t`, cut to at most `max` bytes on a character.
+fn cut_to(t: &str, max: usize) -> &str {
+    let mut end = t.len().min(max);
     while !t.is_char_boundary(end) {
         end -= 1;
     }
@@ -246,6 +257,14 @@ impl Input {
             Input::AudioStays(name) => {
                 let mut m = vec![AUDIO_STAYS];
                 m.extend_from_slice(cut(name).as_bytes());
+                m
+            }
+            Input::App { id, name } => {
+                let mut m = vec![APP];
+                let id = cut_to(id, 255);
+                m.extend_from_slice(id.as_bytes());
+                m.push(0);
+                m.extend_from_slice(cut_to(name, MAX_TEXT - id.len() - 1).as_bytes());
                 m
             }
             Input::View(long) => {
@@ -307,6 +326,13 @@ impl Input {
             RESUMING => Input::Resuming,
             AUDIO_STAYS if b.len() <= MAX_TEXT => Input::AudioStays(String::from_utf8(b.to_vec()).ok()?),
             VIEW if b.len() >= 2 => Input::View(u16_at(0)),
+            APP if b.len() <= MAX_TEXT => {
+                let zero = b.iter().position(|&c| c == 0)?;
+                Input::App {
+                    id: String::from_utf8(b[..zero].to_vec()).ok()?,
+                    name: String::from_utf8(b[zero + 1..].to_vec()).ok()?,
+                }
+            }
             SWIPE if b.len() >= 8 => Input::Swipe {
                 x: u16_at(0),
                 y: u16_at(2),
@@ -343,6 +369,8 @@ mod tests {
             Input::AudioStays("soundcore Liberty 5 Pro".into()),
             Input::AudioStays(String::new()),
             Input::View(1400),
+            Input::App { id: "com.ea.gp.fifamobile".into(), name: "FC Mobile".into() },
+            Input::App { id: String::new(), name: String::new() },
             Input::Swipe { x: 3, y: 4, dx: -250, dy: 1234 },
             Input::Text("héllo 👋".into()),
             Input::Text(String::new()),

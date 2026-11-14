@@ -53,6 +53,17 @@ class ControlService : AccessibilityService() {
             private set
 
         /**
+         * A PC is controlling this phone: keep [frontApp] up to date (its
+         * game controls are per app). Set by [RemoteControl].
+         */
+        @Volatile
+        var watching = false
+            set(on) {
+                field = on
+                if (on) instance?.refreshFrontApp()
+            }
+
+        /**
          * A moving stroke's stretch takes as long as the movement took to
          * come in from the PC, less how long its newest point has already
          * waited, so the finger moves at the mouse's speed instead of in
@@ -66,6 +77,7 @@ class ControlService : AccessibilityService() {
 
         /** A new touch's first stretch (its moves already waiting), ms. */
         private const val FIRST_SEGMENT_MS = 8L
+
 
         /**
          * A finger the PC moved or repeated within this long is one it's
@@ -123,6 +135,10 @@ class ControlService : AccessibilityService() {
         handler = Handler(t.looper)
         instance = this
         Log.i(TAG, "control: on")
+        if (watching) refreshFrontApp()
+        // Copies are noticed here from now on: the log reader (and its
+        // question) isn't needed.
+        ClipWatch.accessibilityOn(this)
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -141,14 +157,62 @@ class ControlService : AccessibilityService() {
         thread = null
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    /** An app: its package, and the name its window shows (its label). */
+    data class App(val id: String, val name: String)
+
+    /** The app in front now, while [watching]; null until known. */
+    @Volatile
+    var frontApp: App? = null
+        private set
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        event ?: return
+        // Instant clipboard: a tap on "Copy", a "Copied" toast... (see
+        // ClipWatch). Only looked at here, never kept.
+        if (CopyHint.looksLikeCopy(this, event)) {
+            Log.i("NudgeClip", "copy seen: ${event.packageName} ${AccessibilityEvent.eventTypeToString(event.eventType)}")
+            // After a tap the app may still be making the copy (an image);
+            // a toast or preview comes after it.
+            ClipWatch.copyHinted(this, wait = event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED)
+        }
+        if (watching && event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            findFrontApp()?.let { frontApp = it }
+        }
+    }
+
+    fun refreshFrontApp() {
+        android.os.Handler(mainLooper).post { findFrontApp()?.let { frontApp = it } }
+    }
+
+    /**
+     * The app window with focus (or the top one): the keyboard, the
+     * notification shade, overlays and Nudge's own screens don't count, so
+     * pulling the shade down over a game keeps the game's controls.
+     */
+    private fun findFrontApp(): App? {
+        val apps = try {
+            windows.filter { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION }
+        } catch (e: RuntimeException) {
+            return null
+        }
+        val w = apps.firstOrNull { it.isFocused } ?: apps.maxByOrNull { it.layer } ?: return null
+        val id = w.root?.packageName?.toString() ?: return null
+        if (id == packageName) return null
+        // The window's title is usually the app's name; some are a class name
+        // ("com.unity3d.player.UnityPlayerActivity"): then the app's label.
+        val title = w.title?.toString()?.takeIf { it.isNotBlank() && !(it.contains('.') && !it.contains(' ')) }
+        val name = title ?: runCatching {
+            packageManager.getApplicationLabel(packageManager.getApplicationInfo(id, 0)).toString()
+        }.getOrDefault(id)
+        return App(id, name)
+    }
 
     override fun onInterrupt() {}
 
     // ---- Input from the PC (any thread) ----
 
     /**
-     * A touch by finger [pointer] (0 the mouse, 1 the game-mode joystick):
+     * A touch by finger [pointer] (0 the mouse, 1 the game-mode joystick, 2+ game-mode key buttons):
      * [action] 0 down, 1 move, 2 up, 3 cancel; [x], [y] 0..1 across the screen.
      */
     fun touch(pointer: Int, action: Int, x: Float, y: Float) = act { onTouch(pointer, action, x, y) }
@@ -597,7 +661,12 @@ class ControlService : AccessibilityService() {
                     still -> 1L
                     else -> FIRST_SEGMENT_MS
                 }
-                parts += Part(f, GestureDescription.StrokeDescription(path, 0, time, !lift), held = !lift, moved = true)
+                // With fingers already held, Android cancels a gesture whose
+                // first moment starts a new one (checked on the S24: every
+                // key button pressed while WASD held the joystick was lost,
+                // and the joystick put back down): it starts 1 ms later.
+                val delay = if (fingers.values.any { it.stroke != null }) 1L else 0L
+                parts += Part(f, GestureDescription.StrokeDescription(path, delay, time, !lift), held = !lift, moved = true)
                 continue
             }
             val start = f.last
@@ -646,6 +715,8 @@ class ControlService : AccessibilityService() {
         parts.take(GestureDescription.getMaxStrokeCount()).forEach { builder.addStroke(it.stroke) }
         inFlight = true
         timings.waited(now - oldest)
+        // For the log if it's cancelled: fingers starting vs carrying on.
+        val mix = "${parts.count { it.finger.stroke == null }} new, ${parts.count { it.finger.stroke != null }} continued"
         val ok = dispatchGesture(builder.build(), object : GestureResultCallback() {
             override fun onCompleted(g: GestureDescription?) {
                 timings.played(SystemClock.uptimeMillis() - now, cancelled = false)
@@ -682,7 +753,7 @@ class ControlService : AccessibilityService() {
                     panning = false
                     swipe = null
                 }
-                Log.i(TAG, "control: a touch on the phone (or Android) cancelled the PC's gesture; $back finger(s) put back")
+                Log.i(TAG, "control: a touch on the phone (or Android) cancelled the PC's gesture ($mix); $back finger(s) put back")
                 pump()
             }
         }, handler)

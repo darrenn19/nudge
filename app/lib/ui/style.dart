@@ -7,7 +7,9 @@ import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
@@ -26,7 +28,87 @@ abstract final class Palette {
   static const warn = Color(0xFFFFC46B);
 }
 
-const _spring = Curves.easeOutCubic;
+/// How things move. Springs, as on Apple's platforms: they settle softly,
+/// carry on with the speed they're given (a released press, a flick), and
+/// can be interrupted at any moment without a jump. Every animation in the
+/// app takes its timing from here, so it all moves with one feel.
+abstract final class Motion {
+  /// iOS's curve for sheets and screens: away quickly, then a long, soft
+  /// landing.
+  static const settle = Cubic(0.32, 0.72, 0, 1);
+
+  /// A spring that lands without overshooting, for things that move a
+  /// long way (pages, sheets, sizes).
+  static const smoothCurve = SpringCurve(response: 0.5, damping: 0.86, span: 0.6);
+
+  /// A spring with a little life: it overshoots a touch and settles (things
+  /// appearing, digits, badges).
+  static const lively = SpringCurve(response: 0.45, damping: 0.7, span: 0.55);
+
+  /// A spring by feel, as in SwiftUI: [response] is about how long one swing
+  /// takes, in seconds; [damping] 1 lands without overshooting, lower
+  /// values bounce.
+  static SpringDescription spring(double response, double damping) {
+    final w = 2 * math.pi / response;
+    return SpringDescription(mass: 1, stiffness: w * w, damping: 2 * damping * w);
+  }
+
+  /// Pressing down: quick and firm, so it shows under the finger at once.
+  static final pressIn = spring(0.16, 1);
+
+  /// Letting go: springs back with a small rebound.
+  static final release = spring(0.4, 0.62);
+
+  /// Drops, banners and things that pop in.
+  static final bouncy = spring(0.48, 0.72);
+
+  /// Sliding home without a wobble.
+  static final smooth = spring(0.42, 1);
+
+  /// Knocks [controller] (unbounded, resting at 0) so it swings up to 1 and
+  /// settles back, with a wobble: a pop that feels physical rather than
+  /// timed.
+  static TickerFuture kick(
+    AnimationController controller, {
+    double response = 0.42,
+    double damping = 0.45,
+  }) {
+    final w0 = 2 * math.pi / response;
+    final decay = damping * w0;
+    final wd = w0 * math.sqrt(1 - damping * damping);
+    // How high one unit of starting speed carries it: the first peak of a
+    // damped swing, x(t) = e^(-decay t) sin(wd t) / wd.
+    final t = math.atan2(wd, decay) / wd;
+    final perSpeed = math.exp(-decay * t) * math.sin(wd * t) / wd;
+    return controller.animateWith(
+      SpringSimulation(spring(response, damping), controller.value, 0, 1 / perSpeed),
+    );
+  }
+}
+
+/// A spring's motion as a curve, for implicit animations
+/// (AnimatedSwitcher, AnimatedSize, Interval…), which take a curve and a
+/// duration rather than a simulation. [span] is the seconds the curve
+/// covers; give the animation about that duration.
+class SpringCurve extends Curve {
+  const SpringCurve({required this.response, required this.damping, required this.span});
+
+  final double response;
+  final double damping;
+  final double span;
+
+  @override
+  double transformInternal(double t) {
+    final w0 = 2 * math.pi / response;
+    final time = t * span;
+    if (damping >= 1) return 1 - math.exp(-w0 * time) * (1 + w0 * time);
+    final decay = damping * w0;
+    final wd = w0 * math.sqrt(1 - damping * damping);
+    return 1 - math.exp(-decay * time) * (math.cos(wd * time) + decay / wd * math.sin(wd * time));
+  }
+}
+
+const _spring = Motion.settle;
 
 /// The clock for slow, ambient motion (the background's drift, an orb's
 /// calm breathing). It ticks 15 times a second rather than every frame:
@@ -254,7 +336,12 @@ class Glass extends StatelessWidget {
   }
 }
 
-/// Shrinks a little while pressed, like iOS buttons.
+/// Shrinks a little while pressed, like iOS buttons, and springs back when
+/// let go, carrying the speed it had.
+///
+/// The press shows the moment the finger lands, even inside something that
+/// scrolls (where a tap is only recognised once the finger lifts or holds),
+/// and lets go as soon as a scroll or swipe takes over.
 class Pressable extends StatefulWidget {
   const Pressable({super.key, required this.child, this.onTap, this.onLongPress});
 
@@ -266,14 +353,32 @@ class Pressable extends StatefulWidget {
   State<Pressable> createState() => _PressableState();
 }
 
-class _PressableState extends State<Pressable> {
+class _PressableState extends State<Pressable> with SingleTickerProviderStateMixin {
+  /// 0 at rest, 1 fully pressed; a spring between, so it can overshoot.
+  late final _press = AnimationController.unbounded(vsync: this);
+  late final _scale = _press.drive(Tween(begin: 1.0, end: 0.955));
   bool _down = false;
 
   /// What the current press is made with (finger, mouse, ...).
   PointerDeviceKind? _kind;
 
   void _set(bool down) {
-    if (_down != down) setState(() => _down = down);
+    if (_down == down) return;
+    _down = down;
+    _press.animateWith(
+      SpringSimulation(
+        down ? Motion.pressIn : Motion.release,
+        _press.value,
+        down ? 1 : 0,
+        _press.velocity,
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _press.dispose();
+    super.dispose();
   }
 
   @override
@@ -282,11 +387,15 @@ class _PressableState extends State<Pressable> {
     return MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : MouseCursor.defer,
       child: Listener(
-        onPointerDown: (e) => _kind = e.kind,
+        onPointerDown: (e) {
+          _kind = e.kind;
+          if (enabled && e.buttons & (kPrimaryButton | kSecondaryButton) != 0) _set(true);
+        },
+        onPointerUp: (_) => _set(false),
+        onPointerCancel: (_) => _set(false),
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTapDown: enabled ? (_) => _set(true) : null,
-          onTapUp: enabled ? (_) => _set(false) : null,
+          // A scroll or swipe won the finger: not a press after all.
           onTapCancel: () => _set(false),
           onTap: widget.onTap == null
               ? null
@@ -306,12 +415,7 @@ class _PressableState extends State<Pressable> {
                   widget.onLongPress!();
                 },
           onSecondaryTap: widget.onLongPress,
-          child: AnimatedScale(
-            scale: _down ? 0.94 : 1,
-            duration: const Duration(milliseconds: 160),
-            curve: _spring,
-            child: widget.child,
-          ),
+          child: ScaleTransition(scale: _scale, child: widget.child),
         ),
       ),
     );
@@ -356,8 +460,8 @@ class GlassIconButton extends StatelessWidget {
               right: 2,
               child: AnimatedScale(
                 scale: dot ? 1 : 0,
-                duration: const Duration(milliseconds: 250),
-                curve: Curves.easeOutBack,
+                duration: const Duration(milliseconds: 550),
+                curve: Motion.lively,
                 child: Container(
                   width: 9,
                   height: 9,
@@ -438,6 +542,23 @@ class NudgePage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    void back() => Navigator.of(context).maybePop();
+    // On a computer: Esc, or the mouse's back button, goes back.
+    return CallbackShortcuts(
+      bindings: {const SingleActivator(LogicalKeyboardKey.escape): back},
+      child: Focus(
+        autofocus: true,
+        child: Listener(
+          onPointerDown: (e) {
+            if (e.buttons & kBackMouseButton != 0) back();
+          },
+          child: _page(context),
+        ),
+      ),
+    );
+  }
+
+  Widget _page(BuildContext context) {
     return Scaffold(
       backgroundColor: Colors.transparent,
       body: RepaintBoundary(
@@ -533,6 +654,8 @@ class Orb extends StatefulWidget {
   State<Orb> createState() => _OrbState();
 }
 
+final _digits = RegExp(r'\d');
+
 class _OrbState extends State<Orb> with TickerProviderStateMixin, _AmbientMotion {
   late final _breath = AnimationController(vsync: this, duration: _period);
   late final _wave = AnimationController(vsync: this, duration: const Duration(milliseconds: 1100));
@@ -587,7 +710,8 @@ class _OrbState extends State<Orb> with TickerProviderStateMixin, _AmbientMotion
     final d = widget.size * fraction;
     final disc = RepaintBoundary(
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 400),
+        duration: const Duration(milliseconds: 500),
+        curve: Motion.settle,
         width: d,
         height: d,
         decoration: BoxDecoration(
@@ -620,10 +744,20 @@ class _OrbState extends State<Orb> with TickerProviderStateMixin, _AmbientMotion
   Widget build(BuildContext context) {
     final size = widget.size;
     final centre = AnimatedSwitcher(
-      duration: const Duration(milliseconds: 250),
-      transitionBuilder: (child, a) => FadeTransition(opacity: a, child: child),
+      duration: const Duration(milliseconds: 380),
+      switchInCurve: Motion.settle,
+      switchOutCurve: Curves.easeIn,
+      transitionBuilder: (child, a) => FadeTransition(
+        opacity: a,
+        child: ScaleTransition(scale: Tween(begin: 0.96, end: 1.0).animate(a), child: child),
+      ),
       child: Column(
-        key: ValueKey('${widget.icon}|${widget.label}|${widget.sublabel}|${widget.badge != null}'),
+        // Numbers change in place ("Sending 41%" → "42%"); only a change of
+        // words cross-fades.
+        key: ValueKey(
+          '${widget.icon}|${widget.label}|${widget.sublabel?.replaceAll(_digits, '#')}'
+          '|${widget.badge != null}',
+        ),
         mainAxisSize: MainAxisSize.min,
         children: [
           if (widget.icon != null)
@@ -808,6 +942,12 @@ Future<T?> showGlassSheet<T>(BuildContext context, WidgetBuilder builder) {
     backgroundColor: Colors.transparent,
     barrierColor: Colors.black.withValues(alpha: 0.45),
     elevation: 0,
+    // Rises quickly and lands softly; a flick down throws it away.
+    sheetAnimationStyle: const AnimationStyle(
+      duration: Duration(milliseconds: 520),
+      reverseDuration: Duration(milliseconds: 320),
+      curve: Motion.settle,
+    ),
     builder: (context) => Padding(
       padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
       child: SafeArea(
@@ -893,13 +1033,18 @@ class _Toast extends StatefulWidget {
 }
 
 class _ToastState extends State<_Toast> with SingleTickerProviderStateMixin {
-  late final _show = AnimationController(vsync: this, duration: const Duration(milliseconds: 450));
+  /// 1 shown, 0 gone; a spring between, so it drops in with a little give
+  /// and can be held and flicked away with a finger.
+  late final _show = AnimationController.unbounded(vsync: this);
   Timer? _timer;
+
+  /// How far a drag has to pull it to count as a full hide.
+  static const _travel = 90.0;
 
   @override
   void initState() {
     super.initState();
-    _show.forward();
+    _show.animateWith(SpringSimulation(Motion.bouncy, 0, 1, 0));
     final until = widget.until;
     if (until != null) {
       until.whenComplete(_hide);
@@ -910,13 +1055,32 @@ class _ToastState extends State<_Toast> with SingleTickerProviderStateMixin {
 
   bool _hiding = false;
 
-  Future<void> _hide() async {
+  Future<void> _hide({double velocity = 0}) async {
     _timer?.cancel();
     // Once: a swipe and `until` may both ask.
     if (!mounted || _hiding) return;
     _hiding = true;
-    await _show.reverse();
+    await _show.animateWith(SpringSimulation(Motion.smooth, _show.value, -0.05, velocity));
     widget.onDone();
+  }
+
+  void _drag(DragUpdateDetails d) {
+    if (_hiding) return;
+    _timer?.cancel();
+    final v = _show.value + d.delta.dy / _travel;
+    // Pulled down, it gives a little, then resists.
+    _show.value = v > 1 ? 1 + (v - 1) * 0.3 : v;
+  }
+
+  void _let(DragEndDetails d) {
+    if (_hiding) return;
+    final speed = d.velocity.pixelsPerSecond.dy / _travel;
+    if (speed < -2 || _show.value < 0.55) {
+      _hide(velocity: math.min(speed, 0));
+    } else {
+      _show.animateWith(SpringSimulation(Motion.bouncy, _show.value, 1, speed));
+      if (widget.until == null) _timer = Timer(const Duration(seconds: 3), _hide);
+    }
   }
 
   @override
@@ -928,66 +1092,71 @@ class _ToastState extends State<_Toast> with SingleTickerProviderStateMixin {
 
   @override
   Widget build(BuildContext context) {
-    final curve = CurvedAnimation(
-      parent: _show,
-      curve: Curves.easeOutBack,
-      reverseCurve: Curves.easeIn,
-    );
     return Positioned(
       top: MediaQuery.paddingOf(context).top + 8,
       left: 12,
       right: 12,
       child: Center(
-        child: FadeTransition(
-          opacity: _show,
-          child: SlideTransition(
-            position: Tween(begin: const Offset(0, -1.2), end: Offset.zero).animate(curve),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 440),
-              child: Material(
-                type: MaterialType.transparency,
-                child: GestureDetector(
-                  onVerticalDragEnd: (_) => _hide(),
-                  child: Glass(
-                    radius: 22,
-                    blur: 30,
-                    child: ColoredBox(
-                      color: Palette.top.withValues(alpha: 0.6),
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
-                        child: Row(
-                          children: [
-                            Icon(widget.icon, size: 20, color: Palette.text),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Text(
-                                widget.text,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(color: Palette.text, fontSize: 14),
-                              ),
+        child: AnimatedBuilder(
+          animation: _show,
+          builder: (context, child) {
+            final v = _show.value;
+            return Opacity(
+              opacity: v.clamp(0.0, 1.0),
+              child: Transform.translate(
+                offset: Offset(0, (v - 1) * _travel),
+                // Grows from slightly small as it drops, like a banner
+                // coming out of the top of the screen.
+                child: Transform.scale(scale: 0.9 + 0.1 * v.clamp(0.0, 1.1), child: child),
+              ),
+            );
+          },
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 440),
+            child: Material(
+              type: MaterialType.transparency,
+              child: GestureDetector(
+                onVerticalDragUpdate: _drag,
+                onVerticalDragEnd: _let,
+                child: Glass(
+                  radius: 22,
+                  blur: 30,
+                  child: ColoredBox(
+                    color: Palette.top.withValues(alpha: 0.6),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
+                      child: Row(
+                        children: [
+                          Icon(widget.icon, size: 20, color: Palette.text),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              widget.text,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: Palette.text, fontSize: 14),
                             ),
-                            if (widget.action != null)
-                              CupertinoButton(
-                                padding: const EdgeInsets.symmetric(horizontal: 12),
-                                minimumSize: const Size(0, 32),
-                                onPressed: () {
-                                  widget.onAction?.call();
-                                  _hide();
-                                },
-                                child: Text(
-                                  widget.action!,
-                                  style: const TextStyle(
-                                    color: Palette.accent,
-                                    fontWeight: FontWeight.w600,
-                                    fontSize: 14,
-                                  ),
+                          ),
+                          if (widget.action != null)
+                            CupertinoButton(
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                              minimumSize: const Size(0, 32),
+                              onPressed: () {
+                                widget.onAction?.call();
+                                _hide();
+                              },
+                              child: Text(
+                                widget.action!,
+                                style: const TextStyle(
+                                  color: Palette.accent,
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 14,
                                 ),
-                              )
-                            else
-                              const SizedBox(width: 8),
-                          ],
-                        ),
+                              ),
+                            )
+                          else
+                            const SizedBox(width: 8),
+                        ],
                       ),
                     ),
                   ),
@@ -1001,29 +1170,161 @@ class _ToastState extends State<_Toast> with SingleTickerProviderStateMixin {
   }
 }
 
-/// Moving between screens: the new one fades in while sliding a little,
-/// the old one fades out. The background stays put (it's shared), so only
-/// the content moves: cheap, and calm.
-Route<T> nudgeRoute<T>(WidgetBuilder builder) => PageRouteBuilder<T>(
-  transitionDuration: const Duration(milliseconds: 320),
-  reverseTransitionDuration: const Duration(milliseconds: 260),
-  pageBuilder: (context, _, _) => builder(context),
-  transitionsBuilder: (context, animation, secondary, child) {
-    final inCurve = CurvedAnimation(
-      parent: animation,
-      curve: Curves.easeOutCubic,
-      reverseCurve: Curves.easeInCubic,
-    );
-    final outCurve = CurvedAnimation(parent: secondary, curve: Curves.easeOutCubic);
+/// Moving between screens: the new one slides in a little and settles while
+/// it fades in; the old one eases back and fades. The background stays put
+/// (it's shared), so only the content moves: cheap, and calm.
+///
+/// On Android the system back swipe moves the screen with the finger
+/// (predictive back), and letting go finishes or undoes it from there.
+///
+/// A Material route with [NudgeTransitions] set in the theme for every
+/// platform, so the screen underneath (the home screen too) moves in step.
+Route<T> nudgeRoute<T>(WidgetBuilder builder) => MaterialPageRoute<T>(builder: builder);
+
+/// Nudge's screen transition, for the theme (see [nudgeRoute]).
+class NudgeTransitions extends PageTransitionsBuilder {
+  const NudgeTransitions();
+
+  @override
+  Duration get transitionDuration => const Duration(milliseconds: 520);
+
+  @override
+  Duration get reverseTransitionDuration => const Duration(milliseconds: 420);
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) => _BackSwipe(
+    route: route,
+    child: _NudgeTransition(
+      animation: animation,
+      secondary: secondaryAnimation,
+      // While a finger drives it, it follows the finger exactly.
+      following: route.popGestureInProgress,
+      child: child,
+    ),
+  );
+}
+
+/// Hands Android's back swipe to [route] while it's on top, so the screen
+/// follows the finger.
+class _BackSwipe extends StatefulWidget {
+  const _BackSwipe({required this.route, required this.child});
+
+  final PageRoute<dynamic> route;
+  final Widget child;
+
+  @override
+  State<_BackSwipe> createState() => _BackSwipeState();
+}
+
+class _BackSwipeState extends State<_BackSwipe> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  bool handleStartBackGesture(PredictiveBackEvent event) {
+    final route = widget.route;
+    if (event.isButtonEvent || !route.isCurrent || !route.popGestureEnabled) return false;
+    route.handleStartBackGesture(progress: 1 - event.progress);
+    return true;
+  }
+
+  @override
+  void handleUpdateBackGestureProgress(PredictiveBackEvent event) =>
+      widget.route.handleUpdateBackGestureProgress(progress: 1 - event.progress);
+
+  @override
+  void handleCancelBackGesture() => widget.route.handleCancelBackGesture();
+
+  @override
+  void handleCommitBackGesture() => widget.route.handleCommitBackGesture();
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
+class _NudgeTransition extends StatefulWidget {
+  const _NudgeTransition({
+    required this.animation,
+    required this.secondary,
+    required this.following,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final Animation<double> secondary;
+  final bool following;
+  final Widget child;
+
+  @override
+  State<_NudgeTransition> createState() => _NudgeTransitionState();
+}
+
+class _NudgeTransitionState extends State<_NudgeTransition> {
+  // Coming in: settles. Going out (back): leaves quickly, the same curve
+  // played the other way, so neither direction starts sluggishly.
+  late final _move = CurvedAnimation(
+    parent: widget.animation,
+    curve: Motion.settle,
+    reverseCurve: Motion.settle.flipped,
+  );
+  late final _fade = CurvedAnimation(
+    parent: widget.animation,
+    curve: const Interval(0, 0.5, curve: Curves.easeOut),
+    reverseCurve: const Interval(0.35, 1, curve: Curves.easeIn),
+  );
+  late final _under = CurvedAnimation(
+    parent: widget.secondary,
+    curve: Motion.settle,
+    reverseCurve: Motion.settle.flipped,
+  );
+
+  @override
+  void dispose() {
+    _move.dispose();
+    _fade.dispose();
+    _under.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final following = widget.following;
+    final a = following ? widget.animation : _move;
+    final under = following ? widget.secondary : _under;
     return FadeTransition(
-      opacity: inCurve,
+      opacity: following ? widget.animation : _fade,
       child: SlideTransition(
-        position: Tween(begin: const Offset(0.06, 0), end: Offset.zero).animate(inCurve),
-        child: FadeTransition(opacity: Tween(begin: 1.0, end: 0.0).animate(outCurve), child: child),
+        position: a.drive(Tween(begin: Offset(following ? 0.35 : 0.08, 0), end: Offset.zero)),
+        // Covered by a newer screen: eases back, smaller and fainter.
+        child: FadeTransition(
+          opacity: under.drive(Tween(begin: 1.0, end: 0.0)),
+          child: SlideTransition(
+            position: under.drive(Tween(begin: Offset.zero, end: const Offset(-0.04, 0))),
+            child: ScaleTransition(
+              scale: under.drive(Tween(begin: 1.0, end: 0.97)),
+              child: widget.child,
+            ),
+          ),
+        ),
       ),
     );
-  },
-);
+  }
+}
 
 /// A yes/no question, in Nudge's glass.
 Future<bool> confirm(
@@ -1038,7 +1339,6 @@ Future<bool> confirm(
     barrierDismissible: true,
     barrierLabel: 'Cancel',
     barrierColor: Colors.black.withValues(alpha: 0.5),
-    transitionDuration: const Duration(milliseconds: 220),
     pageBuilder: (context, _, _) => Center(
       child: Padding(
         padding: const EdgeInsets.all(32),
@@ -1092,13 +1392,18 @@ Future<bool> confirm(
         ),
       ),
     ),
+    transitionDuration: const Duration(milliseconds: 420),
+    // Comes in from a touch larger and settles, like an iOS alert; leaves
+    // by fading where it is.
     transitionBuilder: (context, a, _, child) => FadeTransition(
-      opacity: a,
+      opacity: CurvedAnimation(
+        parent: a,
+        curve: const Interval(0, 0.45, curve: Curves.easeOut),
+      ),
       child: ScaleTransition(
-        scale: Tween(
-          begin: 0.94,
-          end: 1.0,
-        ).animate(CurvedAnimation(parent: a, curve: Curves.easeOutCubic)),
+        scale: Tween(begin: 1.1, end: 1.0).animate(
+          CurvedAnimation(parent: a, curve: Motion.smoothCurve, reverseCurve: const Threshold(0)),
+        ),
         child: child,
       ),
     ),
@@ -1319,7 +1624,11 @@ extension on _MenuSheetState {
           children: [
             Icon(item.icon, color: color, size: 20),
             const SizedBox(height: 6),
-            Text(item.label, textAlign: TextAlign.center, style: TextStyle(color: color, fontSize: 15)),
+            Text(
+              item.label,
+              textAlign: TextAlign.center,
+              style: TextStyle(color: color, fontSize: 15),
+            ),
           ],
         ),
       ),
@@ -1434,4 +1743,99 @@ class _CodeQrState extends State<CodeQr> {
       child: _ready ? _qr : null,
     ),
   );
+}
+
+/// A six-digit pairing code, one digit to a glass cell, in two groups of
+/// three, to read and compare at a glance. Whenever the code changes the
+/// digits rise into place one after another.
+class CodeDigits extends StatefulWidget {
+  const CodeDigits(this.code, {super.key, this.height = 64});
+
+  final String code;
+
+  /// Each cell's height; they narrow to fit if space is short.
+  final double height;
+
+  @override
+  State<CodeDigits> createState() => _CodeDigitsState();
+}
+
+class _CodeDigitsState extends State<CodeDigits> with SingleTickerProviderStateMixin {
+  late final _in = AnimationController(vsync: this, duration: const Duration(milliseconds: 800))
+    ..forward();
+
+  String get _code => widget.code.replaceAll(RegExp(r'\D'), '');
+
+  @override
+  void didUpdateWidget(CodeDigits old) {
+    super.didUpdateWidget(old);
+    if (old.code.replaceAll(RegExp(r'\D'), '') != _code) _in.forward(from: 0);
+  }
+
+  @override
+  void dispose() {
+    _in.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final code = _code;
+    return Semantics(
+      label: 'Code ${code.split('').join(' ')}',
+      excludeSemantics: true,
+      child: LayoutBuilder(
+        builder: (context, box) {
+          final h = widget.height;
+          final gap = h * 0.12;
+          final split = h * 0.32;
+          final fit = (box.maxWidth - 4 * gap - split) / 6;
+          final w = math.min(h * 0.76, fit);
+          return Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < code.length; i++) ...[
+                if (i == 3) SizedBox(width: split) else if (i > 0) SizedBox(width: gap),
+                _cell(i, code[i], w, h),
+              ],
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _cell(int i, String digit, double w, double h) {
+    final start = i * 0.06;
+    return FadeTransition(
+      opacity: _in.drive(CurveTween(curve: Interval(start, start + 0.3, curve: Curves.easeOut))),
+      child: SlideTransition(
+        position: _in.drive(
+          Tween(
+            begin: const Offset(0, 0.45),
+            end: Offset.zero,
+          ).chain(CurveTween(curve: Interval(start, start + 0.6, curve: Motion.lively))),
+        ),
+        child: Container(
+          width: w,
+          height: h,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: Palette.glass,
+            borderRadius: BorderRadius.circular(h * 0.26),
+            border: Border.all(color: Palette.glassBorder),
+          ),
+          child: Text(
+            digit,
+            style: TextStyle(
+              color: Palette.text,
+              fontSize: h * 0.52,
+              fontWeight: FontWeight.w600,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

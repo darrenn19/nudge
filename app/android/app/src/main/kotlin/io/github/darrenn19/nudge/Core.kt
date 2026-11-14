@@ -67,6 +67,9 @@ object Core {
     /** Tell the PC its sound stays on this phone, on headphones [name]; empty: it's sent again. */
     @JvmStatic external fun mirrorAudioStays(id: Long, name: String)
 
+    /** Tell the PC which app is in front (package [app], label [name]): it keeps game controls per app. */
+    @JvmStatic external fun mirrorApp(id: Long, app: String, name: String)
+
     /** End a session. */
     @JvmStatic external fun mirrorClose(id: Long)
 

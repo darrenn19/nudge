@@ -2,6 +2,7 @@ package io.github.darrenn19.nudge
 
 import android.Manifest
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.PixelFormat
@@ -19,15 +20,24 @@ import android.view.WindowManager
  * copied, with Nudge in the background.
  *
  * Android (10+) lets only the app in front read the clipboard, and doesn't
- * even tell background apps it changed. Two workarounds, as KDE Connect does:
- *  - Noticing: Android logs "Denying clipboard access to <app>" each time it
- *    skips telling us about a change. Reading the log needs READ_LOGS, which
- *    can only be granted from a computer (adb), once.
+ * even tell background apps it changed. So:
+ *  - Noticing, best: Nudge's Accessibility Service (the one that lets a PC
+ *    control the phone) sees a tap on "Copy", a "Copied" toast... (see
+ *    [CopyHint]). Its switch stays on through restarts and updates, so it's
+ *    set up once.
+ *  - Noticing, otherwise: Android logs "Denying clipboard access to <app>"
+ *    each time it skips telling us about a change. Reading the log needs
+ *    READ_LOGS (granted from a computer, once), and since Android 13 a
+ *    one-time "Allow access to all device logs?" each time the reader
+ *    starts, which is every time Nudge's process does (an update, Android
+ *    freeing memory). Android keeps no lasting answer: in AOSP's
+ *    LogcatManagerService approvals live 60 s, in memory. So the log is only
+ *    used while the Accessibility switch is off.
  *  - Reading: a 1-pixel invisible window takes focus for a moment (needs
  *    "Appear on top"); while it has focus, the clipboard can be read.
  *
- * Without both permissions this does nothing, and the notification's "Send
- * clipboard" button and opening Nudge still work.
+ * Without these this does nothing, and the notification's "Send clipboard"
+ * button and opening Nudge still work.
  */
 object ClipWatch {
     private val main = Handler(Looper.getMainLooper())
@@ -46,8 +56,22 @@ object ClipWatch {
     fun canReadLogs(context: Context) =
         context.checkSelfPermission(Manifest.permission.READ_LOGS) == PackageManager.PERMISSION_GRANTED
 
-    /** Watching, and Android lets it see copies. */
-    fun running() = reader?.isAlive == true && allowed
+    /**
+     * Nudge's Accessibility switch is on (it may not be connected yet, just
+     * after Nudge starts): copies are noticed through it.
+     */
+    fun accessibilityEnabled(context: Context): Boolean {
+        val enabled = Settings.Secure.getString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+        ) ?: return false
+        val me = ComponentName(context, ControlService::class.java)
+        return enabled.split(':').any { ComponentName.unflattenFromString(it) == me }
+    }
+
+    /** Copies made on this phone are noticed and sent with Nudge in the background. */
+    fun running(context: Context) = canDrawOverlay(context) &&
+        (accessibilityEnabled(context) || reader?.isAlive == true && allowed)
 
     @Volatile private var process: Process? = null
 
@@ -73,6 +97,10 @@ object ClipWatch {
      */
     fun start(context: Context, again: Boolean = false) {
         val app = context.applicationContext
+        if (accessibilityEnabled(app)) {
+            stopReader()
+            return
+        }
         if (!canDrawOverlay(app) || !canReadLogs(app)) return
         val alive = reader?.isAlive == true
         if (alive && (allowed || askedOnScreen && !again)) return
@@ -127,10 +155,43 @@ object ClipWatch {
      * instant clipboard is set up, say it's paused until Nudge is opened.
      */
     fun serviceStarted(context: Context) {
-        if (canDrawOverlay(context) && canReadLogs(context) && !running()) {
+        if (canDrawOverlay(context) && canReadLogs(context) && !running(context)) {
             Notifications.clipboardPaused(context)
         }
     }
+
+    /** The Accessibility Service connected: it notices copies now. */
+    fun accessibilityOn(context: Context) {
+        stopReader()
+        Notifications.clipboardResumed(context)
+    }
+
+    private fun stopReader() {
+        if (reader == null) return
+        process?.destroy()
+        process = null
+        reader?.interrupt()
+        reader = null
+        allowed = false
+        Log.i(TAG, "log reader stopped: the Accessibility Service notices copies")
+    }
+
+    /**
+     * The Accessibility Service saw what looks like a copy (see [CopyHint]):
+     * read it now, and if the app hasn't put it on the clipboard yet (an
+     * image is often copied a moment after the tap), catch it as it lands.
+     */
+    fun copyHinted(context: Context, wait: Boolean) {
+        val app = context.applicationContext
+        val at = SystemClock.uptimeMillis()
+        // The "Copied" toast and the system's preview echo a copy just read.
+        if (!canDrawOverlay(app) || isQuiet() || at - lastRead < ECHO_MS) return
+        main.post { grab(app, wait, since = at) }
+    }
+
+    /** When a copy was last read (uptime), to ignore its echoes. */
+    @Volatile private var lastRead = 0L
+    private const val ECHO_MS = 1500L
 
     /** Nudge is about to put text from another device on the clipboard. */
     fun quietForOwnChange() {
@@ -150,31 +211,54 @@ object ClipWatch {
         main.post {
             if (pending) return@post
             pending = true
+            val at = SystemClock.uptimeMillis()
             main.postDelayed({
                 pending = false
-                grab(context)
+                grab(context, wait = false, since = at)
             }, 60)
         }
     }
 
-    /** Take focus for a moment with an invisible window, read, let go. */
-    private fun grab(context: Context) {
-        Log.i(TAG, "copy noticed")
+    /** While [grab] waits for a copy to land: told when the clipboard changes. */
+    private var waiting: ClipboardManager.OnPrimaryClipChangedListener? = null
+
+    /**
+     * Take focus for a moment with an invisible window, read, let go. With
+     * [wait], if nothing new is there yet, keep focus (and with it the right
+     * to be told about changes) a little longer for the copy to land.
+     * [since]: when the copy was noticed, for the log.
+     */
+    private fun grab(context: Context, wait: Boolean, since: Long) {
         if (grabbing != null || !canDrawOverlay(context)) return
         val windows = context.getSystemService(WindowManager::class.java) ?: return
+        val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
+        fun took() = SystemClock.uptimeMillis() - since
+        // Only the reading needs focus; sending (and reading an image's
+        // bytes) happens after, off the main thread.
+        fun readAndSend(): Boolean {
+            val item = ClipSync.copiedItem(context) ?: return false
+            lastRead = SystemClock.uptimeMillis()
+            Log.i(TAG, "copy read ${took()} ms after it was noticed; sending")
+            Thread { ClipSync.send(context, item) }.start()
+            return true
+        }
         val view = object : View(context) {
             override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
                 super.onWindowFocusChanged(hasWindowFocus)
-                if (hasWindowFocus) {
-                    // Only the reading needs focus; sending (and reading an
-                    // image's bytes) happens after.
-                    val item = ClipSync.copiedItem(context)
-                    Log.i(TAG, if (item == null) "nothing new to send" else "sending")
+                if (!hasWindowFocus || grabbing !== this) return
+                Log.i(TAG, "focus after ${took()} ms")
+                if (readAndSend() || !wait) {
                     // Not from inside the focus callback: Android is still
                     // handling it, and removing the window now crashes.
                     main.post { release(windows) }
-                    if (item != null) Thread { ClipSync.send(context, item) }.start()
+                    return
                 }
+                if (waiting != null) return
+                val listener = ClipboardManager.OnPrimaryClipChangedListener {
+                    if (!isQuiet() && readAndSend()) main.post { release(windows) }
+                }
+                waiting = listener
+                clipboard.addPrimaryClipChangedListener(listener)
             }
         }
         val params = WindowManager.LayoutParams(
@@ -195,12 +279,22 @@ object ClipWatch {
             return
         }
         // Never keep focus for long, whatever happens.
-        main.postDelayed({ release(windows) }, 800)
+        main.postDelayed({
+            if (grabbing === view) {
+                if (waiting != null) Log.i(TAG, "nothing new copied after ${took()} ms")
+                release(windows)
+            }
+        }, if (wait) 1200 else 800)
     }
 
     private fun release(windows: WindowManager) {
         val view = grabbing ?: return
         grabbing = null
+        waiting?.let { listener ->
+            view.context.getSystemService(ClipboardManager::class.java)
+                ?.removePrimaryClipChangedListener(listener)
+        }
+        waiting = null
         runCatching { windows.removeView(view) }
     }
 

@@ -159,15 +159,25 @@ object ClipSync {
      * clipboard. Returns the names reached. Blocks: off the main thread.
      */
     fun send(context: Context, item: Item): List<String> {
+        val start = android.os.SystemClock.uptimeMillis()
+        var what = "text"
+        var readMs = 0L
         val json = when (item) {
             is Item.Text -> runCatching { Core.sendClipboard(null, item.text) }.getOrNull()
             is Item.Image -> {
                 val data = readImage(context, item) ?: return emptyList()
+                readMs = android.os.SystemClock.uptimeMillis() - start
+                what = "${item.mime} ${data.size / 1024} KB"
                 runCatching { Core.sendClipboardImage(null, item.mime, data) }.getOrNull()
             }
         }
         val reached = json?.let { runCatching { org.json.JSONArray(it) }.getOrNull() }
         val names = reached?.let { r -> (0 until r.length()).map { r.getString(it) } }.orEmpty()
+        val took = android.os.SystemClock.uptimeMillis() - start
+        android.util.Log.i(
+            "NudgeClip",
+            "sent $what in $took ms (reading ${readMs} ms) to ${names.ifEmpty { listOf("no one") }}",
+        )
         if (names.isEmpty()) unsent(context, item)
         return names
     }

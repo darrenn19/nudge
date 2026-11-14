@@ -1,13 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- ControlService: gestures and typing for the PC controlling this phone
      during screen mirroring. Window content only to find the focused text
-     field; no events are needed. -->
+     field; window changes (and the window list) only to tell the PC which
+     app is in front, for its per-game controls. Taps and toasts only to
+     notice a copy (a tap on "Copy", a "Copied" toast) for instant clipboard
+     (CopyHint.kt). No delay before events: a copy is read the moment it
+     happens. -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:description="@string/control_description"
-    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeViewClicked|typeNotificationStateChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagDefault|flagInputMethodEditor"
+    android:accessibilityFlags="flagDefault|flagInputMethodEditor|flagRetrieveInteractiveWindows"
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
-    android:notificationTimeout="1000"
+    android:notificationTimeout="0"
     android:isAccessibilityTool="false" />

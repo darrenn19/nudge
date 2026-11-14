@@ -189,10 +189,10 @@ class NudgeRoot extends StatelessWidget {
   }
 }
 
-/// Always dark, with iOS-style motion on every platform, so the phone and
-/// the desktop look and feel the same.
+/// Always dark, with the same calm, spring-like motion on every platform, so
+/// the phone and the desktop look and feel the same.
 ThemeData _theme() {
-  const transitions = CupertinoPageTransitionsBuilder();
+  const transitions = NudgeTransitions();
   return ThemeData(
     brightness: Brightness.dark,
     colorScheme: ColorScheme.fromSeed(

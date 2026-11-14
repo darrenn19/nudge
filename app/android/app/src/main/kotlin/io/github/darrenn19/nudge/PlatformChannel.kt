@@ -25,9 +25,16 @@ class PlatformChannel(private val context: Context) : MethodChannel.MethodCallHa
                 mapOf(
                     "overlay" to ClipWatch.canDrawOverlay(context),
                     "logs" to ClipWatch.canReadLogs(context),
-                    "running" to ClipWatch.running(),
+                    "accessibility" to ClipWatch.accessibilityEnabled(context),
+                    "running" to ClipWatch.running(context),
                 ),
             )
+            "openAccessibilitySettings" -> {
+                val intent = ControlService.settingsIntent(context)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { context.startActivity(intent) }
+                result.success(null)
+            }
             "openOverlaySettings" -> {
                 val intent = android.content.Intent(
                     android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,

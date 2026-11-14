@@ -25,18 +25,34 @@
 //! **Game mode** (F2, or the title bar menu): WASD and the arrow keys work a
 //! game's on-screen joystick, as a second finger, while the mouse taps the
 //! buttons. The keys push a finger from the joystick's centre toward the
-//! direction held (diagonals too) and lift it when let go. Right-drag on the
-//! picture places the joystick: press on its centre, release at its rim (a
-//! plain right-click moves only the centre). Placed once per phone and
-//! orientation, remembered in `%APPDATA%\Nudge\game-controls.txt`. Typing
-//! is off in game mode; Esc is still Back. The phone is told (`Input::Mode`)
-//! and sends a smaller picture meanwhile, for less latency.
+//! direction held (diagonals too) and lift it when let go. The joystick is
+//! where most games have one, low on the left (`game::Joystick`): nothing to
+//! place, and not drawn. The right button does nothing (Back would pause
+//! the game).
+//!
+//! Key buttons: any other key can be bound to a spot on the picture (a
+//! game's Shoot or Sprint button). Holding the key holds a finger there,
+//! each key its own finger (pointers 2 and up), so they go together with
+//! each other, the joystick and the mouse. A key press goes out the moment
+//! it comes in, like a click. Set up in the editor (F3, or the "..." menu):
+//! click to add a button, press its key; drag to move, scroll to resize,
+//! right-click or Delete to remove; Esc when done. Meanwhile nothing goes to
+//! the phone.
+//!
+//! The buttons are kept per phone, app in front
+//! (`Input::App`) and orientation (`super::game`), so each game keeps its
+//! own. Typing is off in game mode; Esc is still Back. The phone is told
+//! (`Input::Mode`) and sends a smaller picture meanwhile, for less latency.
 //!
 //! Everything here runs on the window's thread, except `set_status`.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+
+use super::game::{self, Button, Joystick, Layout, Layouts};
 
 use nudge_core::input::{self, ControlStatus, Input, Key, TouchAction};
 use tokio::sync::mpsc::UnboundedSender;
@@ -49,13 +65,29 @@ use windows::core::PCWSTR;
 /// What the phone last said about control: 255 = nothing yet.
 static STATUS: AtomicU8 = AtomicU8::new(255);
 
+/// The app in front on the phone (ID, name), as it last said; taken by
+/// `tick` on the window's thread.
+static APP: Mutex<Option<(String, String)>> = Mutex::new(None);
+
 /// While the button is held still, its position is sent again this often
 /// (the phone lifts a finger it hears nothing about for a second).
 const HOLD_REPEAT: Duration = Duration::from_millis(200);
 
-/// The mouse's finger, and the game-mode joystick's.
+/// The mouse's finger, and the game-mode joystick's. Key buttons take
+/// the next free ones from `FIRST_BUTTON`.
 const MOUSE: u8 = 0;
 const JOYSTICK: u8 = 1;
+const FIRST_BUTTON: u8 = 2;
+
+/// Android plays at most this many fingers at once (`GestureDescription.
+/// getMaxStrokeCount`, 20 on Android 8+): the mouse, the joystick and 18 keys.
+const MAX_FINGERS: u8 = 20;
+
+/// In the editor a circle can be grabbed this far out (px), however small.
+const GRAB_PX: f64 = 14.0;
+
+/// How long an editor note ("W moves the joystick") shows.
+const NOTE_FOR: Duration = Duration::from_secs(4);
 
 /// Movement keys held, as bits.
 const UP: u8 = 1;
@@ -103,27 +135,30 @@ const VIEW_SETTLE: Duration = Duration::from_millis(400);
 /// ...and only when it changed by more than this share.
 const VIEW_CHANGE: f64 = 0.12;
 
-/// A right-drag shorter than this (client pixels) only moves the centre.
-const MIN_RADIUS_DRAG: i32 = 8;
-
-/// A game's joystick: its centre as fractions of the picture, its radius as
-/// a fraction of the picture's shorter side.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Joystick {
-    x: f64,
-    y: f64,
-    r: f64,
+/// Something in the editor: a button (its index).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Item {
+    Button(usize),
 }
 
-impl Joystick {
-    /// Where most games put it: low on the left.
-    fn default_for(landscape: bool) -> Self {
-        if landscape {
-            Self { x: 0.16, y: 0.70, r: 0.14 }
-        } else {
-            Self { x: 0.25, y: 0.80, r: 0.14 }
-        }
-    }
+/// A key held on a button: its finger and where it is.
+struct Held {
+    pointer: u8,
+    x: u16,
+    y: u16,
+    sent: Instant,
+}
+
+/// The editor, while it's open.
+#[derive(Default)]
+struct Editor {
+    /// Clicked last: a key pressed now binds to it (a button).
+    selected: Option<Item>,
+    /// Being dragged with the left button, and where in it it was grabbed
+    /// (picture fractions from its centre).
+    dragging: Option<(Item, f64, f64)>,
+    /// Said under the editor's title for a moment ("W moves the joystick").
+    note: Option<(String, Instant)>,
 }
 
 #[derive(Default)]
@@ -147,10 +182,15 @@ struct State {
     /// The joystick finger, while down: its position, and when it was last sent.
     joy_at: Option<(u16, u16)>,
     joy_sent: Option<Instant>,
-    /// Where a right-drag placing the joystick started (client pixels).
-    placing: Option<(i32, i32)>,
-    /// Placed joysticks, by "<phone>\t<landscape|portrait>".
-    joysticks: std::collections::HashMap<String, Joystick>,
+    /// Game controls of every phone and app (`super::game`).
+    layouts: Layouts,
+    /// The app in front on the phone (ID and name; empty until it says).
+    app: String,
+    app_name: String,
+    /// Key buttons held now, by virtual key.
+    held: HashMap<u16, Held>,
+    /// The game controls editor, while open.
+    editor: Option<Editor>,
     /// The "turn on control on the phone" message was shown.
     explained: bool,
     /// When scrolling last came from a touchpad.
@@ -242,6 +282,7 @@ thread_local! {
 /// Where input goes (the session task).
 pub(super) fn set_sender(to: UnboundedSender<Input>) {
     STATUS.store(255, Relaxed);
+    *APP.lock().unwrap_or_else(|e| e.into_inner()) = None;
     STATE.with_borrow_mut(|s| *s = State { to: Some(to), ..State::default() });
 }
 
@@ -249,13 +290,23 @@ pub(super) fn set_window(hwnd: HWND, title: &str) {
     STATE.with_borrow_mut(|s| {
         s.hwnd = Some(hwnd);
         s.title = title.to_owned();
-        s.joysticks = load_joysticks();
+        s.layouts = Layouts::load();
     });
+}
+
+/// From the session task: the app in front on the phone (`Input::App`).
+pub(super) fn set_app(id: String, name: String) {
+    *APP.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, name));
 }
 
 /// Game mode is on.
 pub(super) fn game() -> bool {
     STATE.with_borrow(|s| s.game)
+}
+
+/// The game controls editor is open.
+pub(super) fn editing() -> bool {
+    STATE.with_borrow(|s| s.editor.is_some())
 }
 
 /// Sends a message to the phone (from the window's menu).
@@ -265,64 +316,130 @@ pub(super) fn send_input(input: Input) {
 
 /// Turns game mode on or off (F2, or the title bar menu).
 pub(super) fn toggle_game() {
+    STATE.with_borrow_mut(|s| set_game(s, !s.game));
+}
+
+fn set_game(s: &mut State, on: bool) {
+    if s.game == on {
+        return;
+    }
+    if !on {
+        close_editor(s);
+    }
+    s.game = on;
+    s.keys = 0;
+    s.high_surrogate = None;
+    update_joystick(s);
+    release_buttons(s);
+    // The phone sends a smaller picture in game mode: less time to encode
+    // and to send each frame.
+    let mode = if s.game { input::GAME } else { 0 };
+    send(s, Input::Mode(mode));
+    log::info!("mirror: game mode {}", if s.game { "on" } else { "off" });
+    super::settings::change(|x| x.game = on);
+    super::chrome::invalidate();
+}
+
+/// Opens or closes the game controls editor (F3, or the title bar menu);
+/// opening it turns game mode on.
+pub(super) fn toggle_editor() {
     STATE.with_borrow_mut(|s| {
-        s.game = !s.game;
+        if s.editor.is_some() {
+            close_editor(s);
+            return;
+        }
+        set_game(s, true);
+        // Nothing stays held on the phone while editing.
         s.keys = 0;
-        s.high_surrogate = None;
         update_joystick(s);
-        // The phone sends a smaller picture in game mode: less time to encode
-        // and to send each frame.
-        let mode = if s.game { input::GAME } else { 0 };
-        send(s, Input::Mode(mode));
-        log::info!("mirror: game mode {}", if s.game { "on" } else { "off" });
-        let on = s.game;
-        super::settings::change(|x| x.game = on);
+        release_buttons(s);
+        if let Some((x, y)) = s.down.take() {
+            send(s, Input::Touch { action: TouchAction::Cancel, pointer: MOUSE, x, y });
+        }
+        s.editor = Some(Editor::default());
+        log::info!("mirror: editing game controls for {:?}", s.app);
+        super::chrome::invalidate();
     });
 }
 
-fn joysticks_file() -> Option<std::path::PathBuf> {
-    Some(std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("Nudge").join("game-controls.txt"))
-}
-
-/// Lines of "<phone>\t<orientation>\t<x>\t<y>\t<r>".
-fn load_joysticks() -> std::collections::HashMap<String, Joystick> {
-    let text = joysticks_file().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-    text.lines()
-        .filter_map(|line| {
-            let f: Vec<&str> = line.split('\t').collect();
-            let [name, orientation, x, y, r] = f[..] else { return None };
-            let j = Joystick { x: x.parse().ok()?, y: y.parse().ok()?, r: r.parse().ok()? };
-            Some((format!("{name}\t{orientation}"), j))
-        })
-        .collect()
-}
-
-fn save_joysticks(all: &std::collections::HashMap<String, Joystick>) {
-    let Some(path) = joysticks_file() else { return };
-    let mut text = String::new();
-    for (k, j) in all {
-        text += &format!("{k}\t{}\t{}\t{}\n", j.x, j.y, j.r);
+/// Closes the editor: buttons still without a key go, the rest is saved.
+fn close_editor(s: &mut State) {
+    if s.editor.take().is_none() {
+        return;
     }
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(e) = std::fs::write(&path, text) {
-        log::warn!("mirror: couldn't save the joystick: {e}");
-    }
+    let (phone, app, landscape) = (s.title.clone(), s.app.clone(), landscape(s));
+    s.layouts.change(&phone, &app, landscape, |l| l.buttons.retain(|b| b.vk != 0));
+    s.layouts.save();
+    log::info!("mirror: game controls for {app:?} saved: {} key button(s)", layout(s).buttons.len());
+    super::chrome::invalidate();
 }
 
 fn landscape(s: &State) -> bool {
     s.picture.is_some_and(|r| r.right - r.left > r.bottom - r.top)
 }
 
-fn joystick_key(s: &State) -> String {
-    // The title is the phone's name; tabs would break the file.
-    let name = s.title.replace('\t', " ");
-    format!("{name}\t{}", if landscape(s) { "landscape" } else { "portrait" })
+/// The controls for the app in front and the picture's orientation.
+fn layout(s: &State) -> Layout {
+    s.layouts.get(&s.title, &s.app, landscape(s))
+}
+
+/// Changes them (saved when the editor closes, or by the caller).
+fn change_layout(s: &mut State, f: impl FnOnce(&mut Layout)) {
+    let landscape = landscape(s);
+    s.layouts.change(&s.title, &s.app, landscape, f);
 }
 
 fn joystick(s: &State) -> Joystick {
-    s.joysticks.get(&joystick_key(s)).copied().unwrap_or_else(|| Joystick::default_for(landscape(s)))
+    Joystick::default_for(landscape(s))
+}
+
+/// The picture's size in client pixels, never 0.
+fn picture_size(r: RECT) -> (f64, f64) {
+    ((r.right - r.left).max(1) as f64, (r.bottom - r.top).max(1) as f64)
+}
+
+fn to_wire(f: f64) -> u16 {
+    (f.clamp(0.0, 1.0) * 65535.0).round() as u16
+}
+
+/// Holds (`down`) or lets go of the finger on `vk`'s button. False if the
+/// key has no button here (and none is held).
+fn press(s: &mut State, vk: u16, down: bool) -> bool {
+    if !down {
+        let Some(h) = s.held.remove(&vk) else { return layout(s).buttons.iter().any(|b| b.vk == vk) };
+        send_finger(s, Input::Touch { action: TouchAction::Up, pointer: h.pointer, x: h.x, y: h.y });
+        super::chrome::invalidate();
+        return true;
+    }
+    if s.held.contains_key(&vk) {
+        return true; // the key repeating
+    }
+    let Some(b) = layout(s).buttons.into_iter().find(|b| b.vk == vk) else { return false };
+    let free = (FIRST_BUTTON..MAX_FINGERS).find(|p| s.held.values().all(|h| h.pointer != *p));
+    let Some(pointer) = free else {
+        log::info!("mirror: key button {}: all of the phone's fingers are in use", game::key_name(vk));
+        return true;
+    };
+    let (x, y) = (to_wire(b.x), to_wire(b.y));
+    send_finger(s, Input::Touch { action: TouchAction::Down, pointer, x, y });
+    s.held.insert(vk, Held { pointer, x, y, sent: Instant::now() });
+    super::chrome::invalidate();
+    true
+}
+
+/// Lets go of every key button.
+fn release_buttons(s: &mut State) {
+    for (_, h) in std::mem::take(&mut s.held) {
+        send_finger(s, Input::Touch { action: TouchAction::Up, pointer: h.pointer, x: h.x, y: h.y });
+    }
+}
+
+/// A key button's finger: sent straight away (not after merged mouse
+/// moves: another finger), and not counted as the mouse's (`last_sent`).
+fn send_finger(s: &State, input: Input) {
+    if let Some(to) = &s.to {
+        let _ = to.send(input);
+    }
 }
 
 /// Moves the joystick finger to match the keys held: down at the centre
@@ -337,8 +454,12 @@ fn update_joystick(s: &mut State) {
         // No keys, or opposite ones cancelling out: let go.
         if let Some((x, y)) = s.joy_at.take() {
             send_joy(s, Input::Touch { action: TouchAction::Up, pointer: JOYSTICK, x, y });
+            super::chrome::invalidate();
         }
         return;
+    }
+    if s.joy_at.is_none() {
+        super::chrome::invalidate(); // drawn as held
     }
     let j = joystick(s);
     let (w, h) = ((pic.right - pic.left).max(1) as f64, (pic.bottom - pic.top).max(1) as f64);
@@ -376,58 +497,317 @@ fn movement(vk: VIRTUAL_KEY) -> Option<u8> {
 }
 
 /// Game mode's keys and right button. `None`: not for game mode.
-fn handle_game(s: &mut State, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+fn handle_game(s: &mut State, msg: u32, wp: WPARAM, lp: LPARAM, capture: &mut Option<bool>) -> Option<LRESULT> {
+    if s.editor.is_some() {
+        return handle_editor(s, msg, wp, lp, capture);
+    }
     match msg {
-        WM_KEYDOWN | WM_KEYUP => {
+        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
             let vk = VIRTUAL_KEY(wp.0 as u16);
-            let Some(bit) = movement(vk) else {
-                // Esc (Back), F2, F11 go to the window; the rest is ignored.
-                return if matches!(vk, VK_ESCAPE | VK_F2 | VK_F11) { None } else { Some(LRESULT(0)) };
-            };
-            if msg == WM_KEYDOWN {
-                s.keys |= bit;
-            } else {
-                s.keys &= !bit;
+            let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+            // With Alt held keys come as "system" keys: only bound ones are
+            // ours (Alt itself, say); Alt+F4, Alt+Enter, Alt+Tab stay Windows'.
+            let system = matches!(msg, WM_SYSKEYDOWN | WM_SYSKEYUP);
+            // (Key-ups still let go of whatever the key held.)
+            if system && down && matches!(vk, VK_F4 | VK_RETURN | VK_TAB | VK_SPACE) {
+                return None;
             }
-            update_joystick(s);
+            if let Some(bit) = movement(vk) {
+                if down {
+                    s.keys |= bit;
+                } else {
+                    s.keys &= !bit;
+                }
+                update_joystick(s);
+            } else if press(s, vk.0, down) {
+                // A key button: held while the key is.
+            } else if system || matches!(vk, VK_ESCAPE | VK_F2 | VK_F3 | VK_F11) {
+                return None; // the window's (Esc is Back)
+            }
+            // Other keys do nothing in game mode.
         }
         WM_CHAR => {} // no typing in game mode
         // Another window has the keyboard: its key-ups won't come here.
         WM_KILLFOCUS => {
             s.keys = 0;
             update_joystick(s);
+            release_buttons(s);
             return None;
         }
-        WM_RBUTTONDOWN => {
-            let (x, y) = client_point(lp);
-            place(s, x, y, false)?;
-            s.placing = Some((x, y));
-        }
-        WM_RBUTTONUP => {
-            let (from_x, from_y) = s.placing.take()?;
-            let pic = s.picture?;
-            let (w, h) = ((pic.right - pic.left).max(1) as f64, (pic.bottom - pic.top).max(1) as f64);
-            let (x, y) = client_point(lp);
-            let mut j = joystick(s);
-            j.x = ((from_x - pic.left) as f64 / w).clamp(0.0, 1.0);
-            j.y = ((from_y - pic.top) as f64 / h).clamp(0.0, 1.0);
-            let drag = f64::from((x - from_x).pow(2) + (y - from_y).pow(2)).sqrt();
-            if drag >= f64::from(MIN_RADIUS_DRAG) {
-                j.r = (drag / w.min(h)).clamp(0.02, 0.5);
-            }
-            let key = joystick_key(s);
-            log::info!("mirror: joystick for {key:?} at {j:?}");
-            s.joysticks.insert(key, j);
-            save_joysticks(&s.joysticks);
-            // A finger already down moves to the new place.
-            if let Some((x, y)) = s.joy_at.take() {
-                send_joy(s, Input::Touch { action: TouchAction::Up, pointer: JOYSTICK, x, y });
-            }
-            update_joystick(s);
-        }
+        // Not Back: that would pause the game.
+        WM_RBUTTONDOWN | WM_RBUTTONUP | WM_RBUTTONDBLCLK => {}
         _ => return None,
     }
     Some(LRESULT(0))
+}
+
+/// The editor's mouse and keys; nothing goes to the phone meanwhile.
+/// `None`: the window's (its bar, F2, F11, Alt+F4, touchpad reports).
+fn handle_editor(s: &mut State, msg: u32, wp: WPARAM, lp: LPARAM, capture: &mut Option<bool>) -> Option<LRESULT> {
+    match msg {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = VIRTUAL_KEY(wp.0 as u16);
+            // Alt can be bound; Alt+F4 and other Alt+ keys stay Windows'.
+            if msg == WM_SYSKEYDOWN && vk != VK_MENU {
+                return None;
+            }
+            let selected = s.editor.as_ref().and_then(|e| e.selected);
+            match vk {
+                VK_F2 | VK_F11 => return None,
+                VK_F3 => close_editor(s),
+                VK_ESCAPE => match selected {
+                    // A new button still without a key: dropped.
+                    Some(Item::Button(i)) if layout(s).buttons.get(i).is_some_and(|b| b.vk == 0) => remove_button(s, i),
+                    Some(_) => select(s, None),
+                    None => close_editor(s),
+                },
+                VK_DELETE | VK_BACK => {
+                    if let Some(Item::Button(i)) = selected {
+                        remove_button(s, i);
+                    }
+                }
+                _ => match selected {
+                    Some(Item::Button(i)) => bind(s, i, vk),
+                    None => note(s, "Click a button first, then press its key"),
+                },
+            }
+        }
+        WM_KEYUP | WM_CHAR => {}
+        WM_SYSKEYUP if VIRTUAL_KEY(wp.0 as u16) == VK_MENU => {}
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let (x, y) = client_point(lp);
+            let Some(pic) = s.picture else { return Some(LRESULT(0)) };
+            let (w, h) = picture_size(pic);
+            let (fx, fy) = ((x - pic.left) as f64 / w, (y - pic.top) as f64 / h);
+            if !(0.0..=1.0).contains(&fx) || !(0.0..=1.0).contains(&fy) {
+                select(s, None);
+                return Some(LRESULT(0));
+            }
+            let item = match item_at(s, x, y) {
+                Some(item) => item,
+                None => {
+                    // A new button here, waiting for its key.
+                    if layout(s).buttons.len() >= usize::from(MAX_FINGERS - FIRST_BUTTON) {
+                        note(s, "That's as many buttons as the phone can press at once");
+                        return Some(LRESULT(0));
+                    }
+                    let mut i = 0;
+                    change_layout(s, |l| {
+                        l.buttons.push(Button { vk: 0, x: fx, y: fy, r: game::BUTTON_R });
+                        i = l.buttons.len() - 1;
+                    });
+                    Item::Button(i)
+                }
+            };
+            let (cx, cy, _) = item_shape(&layout(s), item);
+            select(s, Some(item));
+            if let Some(e) = &mut s.editor {
+                e.dragging = Some((item, fx - cx, fy - cy));
+            }
+            *capture = Some(true);
+        }
+        WM_MOUSEMOVE => {
+            let Some((item, gx, gy)) = s.editor.as_ref().and_then(|e| e.dragging) else { return Some(LRESULT(0)) };
+            let Some(pic) = s.picture else { return Some(LRESULT(0)) };
+            let (x, y) = client_point(lp);
+            let (w, h) = picture_size(pic);
+            let fx = ((x - pic.left) as f64 / w - gx).clamp(0.0, 1.0);
+            let fy = ((y - pic.top) as f64 / h - gy).clamp(0.0, 1.0);
+            let Item::Button(i) = item;
+            change_layout(s, |l| {
+                if let Some(b) = l.buttons.get_mut(i) {
+                    (b.x, b.y) = (fx, fy);
+                }
+            });
+            super::chrome::invalidate();
+        }
+        WM_LBUTTONUP => {
+            if let Some(e) = &mut s.editor {
+                e.dragging = None;
+            }
+            s.layouts.save();
+            *capture = Some(false);
+        }
+        WM_CAPTURECHANGED => {
+            if let Some(e) = &mut s.editor {
+                e.dragging = None;
+            }
+        }
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONUP => {}
+        // Right-click: remove a button.
+        WM_RBUTTONUP => {
+            let (x, y) = client_point(lp);
+            if let Some(Item::Button(i)) = item_at(s, x, y) {
+                remove_button(s, i);
+            }
+        }
+        WM_XBUTTONDOWN | WM_XBUTTONUP => return Some(LRESULT(1)),
+        // Scrolling over a circle (or with one selected) resizes it.
+        WM_MOUSEWHEEL => {
+            let (sx, sy) = client_point(lp);
+            let mut pt = POINT { x: sx, y: sy };
+            unsafe {
+                let _ = ScreenToClient(s.hwnd.unwrap_or_default(), &mut pt);
+            }
+            // Nothing there: nothing happens (no scrolling on the phone).
+            let selected = s.editor.as_ref().and_then(|e| e.selected);
+            let Some(item) = item_at(s, pt.x, pt.y).or(selected) else { return Some(LRESULT(0)) };
+            let delta = f64::from(((wp.0 >> 16) & 0xFFFF) as u16 as i16) / 120.0;
+            let grow = 1.1f64.powf(delta);
+            let Item::Button(i) = item;
+            change_layout(s, |l| {
+                if let Some(b) = l.buttons.get_mut(i) {
+                    b.r = (b.r * grow).clamp(game::MIN_R, game::MAX_R);
+                }
+            });
+            s.layouts.save();
+            super::chrome::invalidate();
+        }
+        WM_MOUSEHWHEEL => {}
+        _ => return None,
+    }
+    Some(LRESULT(0))
+}
+
+fn select(s: &mut State, item: Option<Item>) {
+    if let Some(e) = &mut s.editor {
+        e.selected = item;
+        e.note = None;
+    }
+    super::chrome::invalidate();
+}
+
+fn note(s: &mut State, text: &str) {
+    if let Some(e) = &mut s.editor {
+        e.note = Some((text.to_owned(), Instant::now()));
+    }
+    super::chrome::invalidate();
+}
+
+/// Binds `vk` to button `i`; a button that had it before goes.
+fn bind(s: &mut State, i: usize, vk: VIRTUAL_KEY) {
+    if game::reserved(vk) || matches!(vk, VK_DELETE | VK_BACK) {
+        let why = match vk {
+            VK_W | VK_A | VK_S | VK_D | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT => "moves the joystick",
+            VK_DELETE | VK_BACK => "removes the button",
+            VK_ESCAPE => "closes the editor",
+            _ => "is the window's",
+        };
+        note(s, &format!("{} {why}: choose another key", game::key_name(vk.0)));
+        return;
+    }
+    change_layout(s, |l| {
+        if let Some(b) = l.buttons.get_mut(i) {
+            b.vk = vk.0;
+        }
+        let mut j = 0;
+        l.buttons.retain(|b| {
+            j += 1;
+            j - 1 == i || b.vk != vk.0
+        });
+    });
+    s.layouts.save();
+    log::info!("mirror: key button {} for {:?}", game::key_name(vk.0), s.app);
+    select(s, None);
+}
+
+fn remove_button(s: &mut State, i: usize) {
+    change_layout(s, |l| {
+        if i < l.buttons.len() {
+            l.buttons.remove(i);
+        }
+    });
+    s.layouts.save();
+    select(s, None);
+}
+
+/// A circle's centre (picture fractions) and radius (fraction of its shorter side).
+fn item_shape(l: &Layout, item: Item) -> (f64, f64, f64) {
+    let Item::Button(i) = item;
+    l.buttons.get(i).map_or((0.0, 0.0, 0.0), |b| (b.x, b.y, b.r))
+}
+
+/// The circle under a client point: of those it's in (or near, for small
+/// ones), the one whose centre is closest.
+fn item_at(s: &State, x: i32, y: i32) -> Option<Item> {
+    let pic = s.picture?;
+    let (w, h) = picture_size(pic);
+    let l = layout(s);
+    let items = (0..l.buttons.len()).rev().map(Item::Button);
+    let mut best: Option<(Item, f64)> = None;
+    for item in items {
+        let (cx, cy, r) = item_shape(&l, item);
+        let (px, py) = (pic.left as f64 + cx * w, pic.top as f64 + cy * h);
+        let d = ((x as f64 - px).powi(2) + (y as f64 - py).powi(2)).sqrt();
+        if d <= (r * w.min(h)).max(GRAB_PX) && best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((item, d));
+        }
+    }
+    best.map(|(item, _)| item)
+}
+
+/// What to draw over the picture in game mode: the controls (`super::chrome`).
+pub(super) struct Overlay {
+    pub editing: bool,
+    pub circles: Vec<Circle>,
+    /// The editor's title and its line of help.
+    pub hint: Option<(String, String)>,
+}
+
+pub(super) struct Circle {
+    /// Centre and radius, client pixels.
+    pub x: f32,
+    pub y: f32,
+    pub r: f32,
+    pub label: String,
+    /// Held now.
+    pub held: bool,
+    /// Selected in the editor.
+    pub selected: bool,
+}
+
+/// The controls to draw, if any: always in the editor; while playing,
+/// unless switched off ("Show game controls" in the "..." menu).
+pub(super) fn overlay() -> Option<Overlay> {
+    STATE.with(|s| {
+        let s = s.try_borrow().ok()?;
+        if !s.game || (s.editor.is_none() && super::settings::get().hide_keys) {
+            return None;
+        }
+        let pic = s.picture?;
+        let (w, h) = picture_size(pic);
+        let short = w.min(h);
+        let l = layout(&s);
+        let selected = s.editor.as_ref().and_then(|e| e.selected);
+        let at = |x: f64, y: f64, r: f64| (pic.left as f32 + (x * w) as f32, pic.top as f32 + (y * h) as f32, (r * short) as f32);
+        let mut circles = Vec::new();
+        for (i, b) in l.buttons.iter().enumerate() {
+            let (x, y, r) = at(b.x, b.y, b.r);
+            circles.push(Circle {
+                x,
+                y,
+                r,
+                label: if b.vk == 0 { "?".into() } else { game::key_name(b.vk) },
+                held: b.vk != 0 && s.held.contains_key(&b.vk),
+                selected: selected == Some(Item::Button(i)),
+            });
+        }
+        let hint = s.editor.as_ref().map(|e| {
+            let app = if s.app_name.is_empty() { "this app".to_owned() } else { s.app_name.clone() };
+            let title = format!("Game controls for {app}");
+            let waiting = matches!(selected, Some(Item::Button(i)) if l.buttons.get(i).is_some_and(|b| b.vk == 0));
+            let line = match (&e.note, selected) {
+                (Some((n, at)), _) if at.elapsed() < NOTE_FOR => n.clone(),
+                _ if waiting => "Press the key for this button (Esc: cancel)".to_owned(),
+                (_, Some(Item::Button(_))) => "Press a key to change it, Delete to remove it, scroll to resize".to_owned(),
+                _ => "Click where a key should tap, then press the key. Drag to move, scroll to resize, \
+                      right-click to remove. Esc when done"
+                    .to_owned(),
+            };
+            (title, line)
+        });
+        Some(Overlay { editing: s.editor.is_some(), circles, hint })
+    })
 }
 
 /// Where the latest picture was drawn, in client pixels.
@@ -565,7 +945,7 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
     let r = STATE.with_borrow_mut(|s| {
         s.to.as_ref()?;
         if s.game
-            && let Some(r) = handle_game(s, msg, wp, lp)
+            && let Some(r) = handle_game(s, msg, wp, lp, &mut capture)
         {
             return Some(r);
         }
@@ -794,6 +1174,44 @@ pub(super) fn tick() {
             && s.joy_sent.is_none_or(|t| t.elapsed() >= HOLD_REPEAT)
         {
             send_joy(s, Input::Touch { action: TouchAction::Move, pointer: JOYSTICK, x, y });
+        }
+        // Keys held on buttons: still there.
+        let due: Vec<(u8, u16, u16)> = s
+            .held
+            .values_mut()
+            .filter(|h| h.sent.elapsed() >= HOLD_REPEAT)
+            .map(|h| {
+                h.sent = Instant::now();
+                (h.pointer, h.x, h.y)
+            })
+            .collect();
+        for (pointer, x, y) in due {
+            send_finger(s, Input::Touch { action: TouchAction::Move, pointer, x, y });
+        }
+        // Another app in front on the phone: its own controls.
+        if let Some((id, name)) = APP.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && id != s.app
+        {
+            log::info!("mirror: the phone shows {name:?} ({id})");
+            s.app = id;
+            s.app_name = name;
+            if let Some(e) = &mut s.editor {
+                e.selected = None;
+                e.dragging = None;
+            }
+            // A joystick held now moves to this app's.
+            if let Some((x, y)) = s.joy_at.take() {
+                send_joy(s, Input::Touch { action: TouchAction::Up, pointer: JOYSTICK, x, y });
+                update_joystick(s);
+            }
+            super::chrome::invalidate();
+        }
+        // An editor note ran its time: back to the help line.
+        if let Some(e) = &mut s.editor
+            && e.note.as_ref().is_some_and(|(_, at)| at.elapsed() >= NOTE_FOR)
+        {
+            e.note = None;
+            super::chrome::invalidate();
         }
         let status = STATUS.load(Relaxed);
         if s.shown_status == Some((status, s.game)) {
