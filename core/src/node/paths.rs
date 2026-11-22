@@ -126,7 +126,7 @@ impl Shared {
 
     /// The kind of path to `fp` at `ip`. On the PC side a hotspot looks like
     /// any Wi-Fi; it's the hotspot when it's the one joined for this device.
-    fn kind_toward(
+    pub(super) fn kind_toward(
         &self,
         fp: &Fingerprint,
         nets: &[LocalNet],

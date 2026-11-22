@@ -101,6 +101,7 @@ Goal: AirDrop-like behaviour — send/receive with the app closed, receive while
 
 ## Building
 - Windows MSIX: `powershell -File app\windows\packaging\package.ps1` (`-Install` registers it on this PC in Developer Mode). The package provides the Win11 top-level menu (`app/windows/shell`), Share panel, startup task and firewall rules.
+- Windows build failing with missing `cpp_client_wrapper/*.cc` (happens after an Android build): delete `app/.dart_tool/flutter_build` and `app/windows/flutter/ephemeral`, then build again.
 - Android: the Rust core runs in the process via JNI (`app/rust/src/android.rs` ↔ `Core.kt`); `Background.kt` handles events with no window. The Flutter window attaches to the same core.
 
 ## Platform notes
@@ -148,7 +149,7 @@ Goal: better than Microsoft Phone Link on speed, smoothness and integration. Pai
 - Google Play restricts non-accessibility uses of Accessibility Services: expect review friction and needs a prominent disclosure. Sideloaded builds aren't affected.
 
 **Build order (rough effort, one person):**
-1. **Latency spike + tuning** (throwaway, `spikes/mirror-latency` on the PC, `app/android/app/src/debug/.../spike/` on the phone; how to run, including unattended runs over adb: the spike's README). Done 2026-10-28; numbers in `docs/BENCHMARKS.md`.
+1. **Latency spike + tuning** (throwaway; removed 2026-11-20, code in git history up to 9ee930d). Done 2026-10-28; numbers in `docs/BENCHMARKS.md`.
    - Result over Wi-Fi via the direct link, 90 s: median 18.7 ms, p95 32, p99 48, 0 lost frames, 0 freezes (before display time). Through the mesh router: no lost frames either, but p99 ~100 ms.
    - **Settings that carry over:** H.264 High, CBR 30 Mbit/s, 1056×2304, BT.709 limited signalled; intra-refresh (30 frames), no periodic keyframes; encoder speed-ups (`vendor.qti-ext-enc-low-latency.enable`, `KEY_OPERATING_RATE` max, `KEY_LATENCY` 1, `KEY_LOW_LATENCY`): encode 20.5 → 10.7 ms; paced sending (200 Mbit/s cap); phone Wi-Fi low-latency + high-perf locks; 1 s of resend history; PC: GPU decode (Media Foundation), D3D11 video processor, waitable swap chain with newest frame winning, 1 ms timers.
    - Measured: through the router Wi-Fi pauses 50–300 ms; via the direct link (the phone's Wi-Fi Direct group) the network max is ~50 ms.
@@ -247,17 +248,24 @@ CURRENT FIXES
   - Phone (S24, Wi-Fi): copy noticed → read 60 ms → 5 MB photo sent 230 ms (30 ms reading); text 66 ms. Logcat "NudgeClip".
 - "Allow access to all device logs" asked again and again (fix 2026-11-13): Android 13+ asks once per log reader and keeps the answer 60 s in memory (AOSP LogcatManagerService; nothing persistent), and Nudge's process restarts on every update and when Android frees memory. Now copies are noticed by the Accessibility Service (`CopyHint.kt`: a tap on Copy/Cut, a "Copied" toast, the clipboard preview), switched on once; the log reader only runs while that switch is off. Echoes of a copy just read are ignored for 1.5 s; after a tap, focus is held up to 1.2 s for a copy that lands late.
 
+- Background notification popping up again and again (fix 2026-11-20, needs trying on the S24): the service's "Ready to receive" shared its ID with transfer progress, so every finished send re-posted it (back after being swiped away, shade redrawn), and its channel was stuck at LOW importance (Android keeps a channel's first settings). Now it's posted once on a new MIN channel ("Running in background"; old "ready" and "mirror_spike" channels deleted) and progress has its own ID (`Notifications.PROGRESS_ID`).
+- Idle wakeups (2026-11-20): the core's progress loop slept only 250 ms at a time forever; now it waits for a transfer to start (`Shared::transfer_started`). The window's ambient clock stops while the app is hidden (tray, background); progress rings spin only when the amount is unknown.
+- Connection panel (2026-11-20, needs trying): Wi-Fi button on the home screen (`app/lib/ui/connection.dart`). This device's Wi-Fi (Android `Device.wifiInfo`, Windows `netsh wlan show interfaces`), the path to a paired device with round trip and spread (`Node::check_link`, 5 timed status exchanges, `core/src/node/check.rs`), file ETAs (measured speed per path, else ~35% of the Wi-Fi link rate; big files include the direct-link switch), screen-sharing delay / tap-to-response / picture quality estimates, and tips (2.4 GHz, weak signal, jitter, cable). Tests: `app/test/connection_test.dart`, `checks_the_link_to_a_paired_device`.
+
+  - Simplified 2026-11-21: path line plus three tiles, each tinted green / amber / red by its own rating: Files (speed, 1 GB time), Screen sharing (delay, feel), Stability (round-trip spread and signal; ping). The home screen's Wi-Fi icon has no colour (no background checks).
+- Mirror: touchpad swipes and the wheel acted wherever the cursor was (2026-11-21, needs trying): the touchpad's raw reports come whenever the window is in front, and the start point was clamped onto the picture. Now a swipe starts only with the cursor over the picture and no other window in the way (`control::cursor_on_picture`), the wheel and right/middle clicks only over the picture (not the black bars). Swipes snappier: PC sends moves every 4 ms (was 5), the phone plays stretches of 3-8 ms (was 4-12), a new touch's first 5 ms (was 8), touchpad swipes ×1.2 (`SWIPE_GAIN`). A touchpad swipe now starts exactly under the cursor (it was pulled into the middle 60% of the screen, so a swipe on a side card in Recents moved the front one); only a start within 5% of the edge it heads for moves off it (`ControlService.onPan`).
+
 TODO LIST
-- Better pairing UI
-- "Security" screen hiding fix + notification swipes
+- Slightly more responsive trackpad swiping for phone control
 - Mouse tracking (closing open apps, scrolling outside non exapnded window, etc)
+- Sending consistency, times, and "they cancelled" glitch
+- "Security" screen hiding fix + notification swipes
 - Open file from notification (no need to open app)
 - Controlled and better notifications
 - Smoother transitions between window resizing and portrait/landscape
 - Audio switching with headphones connected
 
 POSSIBLE IDEAS
-- Extended display (like PCs)
 - Play sound to find device
 - Nudge MCP for developing on mobile
 - Shared notifications

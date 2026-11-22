@@ -16,13 +16,19 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /** Nudge's notifications: "ready to receive", transfer progress, and "received". */
 object Notifications {
-    private const val READY = "ready"
+    /**
+     * The service's quiet notification. A new ID: Android keeps a channel's
+     * first settings forever, and "ready" was made at a louder level.
+     */
+    private const val READY = "service"
     private const val OFFERS = "offers"
     private const val TRANSFERS = "transfers"
     private const val RECEIVED = "received"
     private const val RECEIVED_GROUP = "io.github.darrenn19.nudge.RECEIVED"
-    /** The service's ongoing notification: "ready" or progress. */
+    /** The service's ongoing notification: posted once, never updated. */
     const val SERVICE_ID = 1
+    /** Files moving: its own entry, so the service's never needs re-posting. */
+    const val PROGRESS_ID = 3
     /** "Instant clipboard is paused" (see [clipboardPaused]). */
     private const val CLIP_PAUSED_ID = 2
     /** "Let <PC> control this phone?" (see [controlSetup]). */
@@ -34,11 +40,13 @@ object Notifications {
     fun createChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(NotificationManager::class.java)
+        // Old channels: the louder "ready" one and the removed mirror spike's.
+        for (old in listOf("ready", "mirror_spike")) runCatching { manager.deleteNotificationChannel(old) }
         manager.createNotificationChannels(
             listOf(
                 // Minimised: no status bar icon or sound, just a line at the
                 // bottom of the shade. Users can turn it off here.
-                NotificationChannel(READY, "Ready to receive", NotificationManager.IMPORTANCE_MIN)
+                NotificationChannel(READY, "Running in background", NotificationManager.IMPORTANCE_MIN)
                     .apply { setShowBadge(false) },
                 // Someone wants to send you files: worth interrupting for.
                 NotificationChannel(OFFERS, "Incoming files", NotificationManager.IMPORTANCE_HIGH),

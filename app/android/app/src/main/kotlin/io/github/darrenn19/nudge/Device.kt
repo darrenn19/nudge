@@ -1,6 +1,9 @@
 package io.github.darrenn19.nudge
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
@@ -44,6 +47,55 @@ object Device {
         probe.delete()
         true
     }.getOrDefault(false)
+
+    /**
+     * The Wi-Fi connection now, for the app's connection panel: signal,
+     * link rates, band. Empty when not on Wi-Fi. The network's name needs
+     * location access, so it's often missing.
+     */
+    fun wifiInfo(context: Context): Map<String, Any?> {
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        val caps = connectivity?.getNetworkCapabilities(connectivity.activeNetwork)
+        val onWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        if (!onWifi) return mapOf("wifi" to false)
+        val fromCaps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) caps?.transportInfo as? WifiInfo else null
+        @Suppress("DEPRECATION") // The fallback before Android 10.
+        val info: WifiInfo? = fromCaps
+            ?: (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.connectionInfo
+        if (info == null) return mapOf("wifi" to true)
+        // Without location access Android says "<unknown ssid>".
+        val ssid = info.ssid?.trim('"')?.takeUnless { it.isBlank() || it == WifiManager.UNKNOWN_SSID }
+        val standard = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            when (info.wifiStandard) {
+                ScanResultStandards.LEGACY -> "Wi-Fi 1-3"
+                ScanResultStandards.N -> "Wi-Fi 4"
+                ScanResultStandards.AC -> "Wi-Fi 5"
+                ScanResultStandards.AX -> "Wi-Fi 6"
+                ScanResultStandards.BE -> "Wi-Fi 7"
+                else -> null
+            }
+        } else {
+            null
+        }
+        return mapOf(
+            "wifi" to true,
+            "name" to ssid,
+            "rssi" to info.rssi.takeIf { it in -126..0 },
+            "rxMbps" to (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) info.rxLinkSpeedMbps else info.linkSpeed).takeIf { it > 0 },
+            "txMbps" to (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) info.txLinkSpeedMbps else info.linkSpeed).takeIf { it > 0 },
+            "mhz" to info.frequency.takeIf { it > 0 },
+            "standard" to standard,
+        )
+    }
+
+    /** `ScanResult.WIFI_STANDARD_*`, by value (some aren't in older SDKs). */
+    private object ScanResultStandards {
+        const val LEGACY = 1
+        const val N = 4
+        const val AC = 5
+        const val AX = 6
+        const val BE = 8
+    }
 
     private var multicastLock: WifiManager.MulticastLock? = null
 

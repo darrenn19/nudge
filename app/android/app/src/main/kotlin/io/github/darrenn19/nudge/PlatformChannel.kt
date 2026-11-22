@@ -16,6 +16,7 @@ class PlatformChannel(private val context: Context) : MethodChannel.MethodCallHa
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "deviceName" -> result.success(Device.name(context))
+            "wifiInfo" -> result.success(Device.wifiInfo(context))
             "downloadsDir" -> result.success(Device.wantedDownloads().path)
             "acquireMulticastLock" -> {
                 Device.holdMulticast(context)

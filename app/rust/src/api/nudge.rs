@@ -115,6 +115,30 @@ pub struct MirrorSession {
     pub sharing: bool,
 }
 
+/// The path to a paired device right now (`NudgeApp::check_link`).
+#[derive(Debug, Clone)]
+pub struct LinkReport {
+    /// "usb", "wired", "hotspot", "wifi" or "other".
+    pub path: String,
+    /// The device's address on that path.
+    pub address: String,
+    /// Request-to-reply times, milliseconds, fastest first.
+    pub round_trips_ms: Vec<f64>,
+    /// Bytes per second a transfer over `path` should reach: measured
+    /// before, or else a modest guess (`speed_measured` says which).
+    pub expected_speed: f64,
+    pub speed_measured: bool,
+    /// Speeds measured on each path to it before, fastest first.
+    pub measured: Vec<PathSpeed>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PathSpeed {
+    pub path: String,
+    /// Bytes per second.
+    pub speed: f64,
+}
+
 /// Something the app should react to. See `nudge_core::NodeEvent`.
 /// Sizes and IDs are i64 so they arrive in Dart as plain `int`s.
 #[derive(Debug, Clone)]
@@ -782,6 +806,30 @@ impl NudgeApp {
                 sharing: m.role == MirrorRole::Sharing,
             })
             .collect()
+    }
+
+    /// Time a few round trips to a paired device and say which path it's
+    /// on, with the speeds measured to it before. Under a second normally.
+    pub async fn check_link(&self, device_id: String) -> Result<LinkReport> {
+        let peer = parse_id(&device_id)?;
+        let node = self.node.clone();
+        let check = runtime()
+            .spawn(async move { node.check_link(&peer).await })
+            .await
+            .context("Nudge runtime stopped")??;
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        Ok(LinkReport {
+            path: check.kind.name().into(),
+            address: check.addr.to_string(),
+            round_trips_ms: check.round_trips.iter().copied().map(ms).collect(),
+            expected_speed: check.expected,
+            speed_measured: check.measured.iter().any(|(k, _)| *k == check.kind),
+            measured: check
+                .measured
+                .iter()
+                .map(|(k, s)| PathSpeed { path: k.name().into(), speed: *s })
+                .collect(),
+        })
     }
 
     /// Whether this device is locked: a locked device's screen is never

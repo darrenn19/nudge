@@ -5,7 +5,8 @@
 //! - Left button: a finger (click = tap, hold = long press, drag = swipe).
 //! - Right button or mouse "back" button: Back. Middle button: Home. Mouse
 //!   "forward" button: Recents.
-//! - Mouse wheel: scrolling where the pointer is, a fixed step per notch.
+//! - Mouse wheel: scrolling where the pointer is (over the picture only), a
+//!   fixed step per notch.
 //!   Touchpad (two-finger) scrolling: like a finger on the phone. The
 //!   content follows the fingers as it would on this PC, measured on the
 //!   picture (`TOUCHPAD_PX_PER_NOTCH`); when they leave the pad the phone's
@@ -114,7 +115,7 @@ const TOUCHPAD_LIFT: Duration = Duration::from_millis(20);
 /// mouse reports up to 1000 times a second: every one sent made a stream of
 /// tiny packets competing with the video for Wi-Fi airtime, and gave the
 /// phone more pieces of gesture than it can play smoothly.
-const MOVE_EVERY: Duration = Duration::from_millis(5);
+const MOVE_EVERY: Duration = Duration::from_millis(4);
 
 /// While two fingers rest on the touchpad mid-swipe, the phone hears this
 /// often that they're still there (it lets go after 400 ms of nothing).
@@ -895,18 +896,29 @@ fn on_pad(s: &mut State, hwnd: HWND, fingers: Vec<super::touchpad::Contact>) {
         _ => {
             // A new swipe, or fingers joined or left: carry on from here (no jump).
             let moved = s.swipe.as_ref().is_some_and(|w| w.moved);
-            let from = s.swipe.as_ref().map(|w| w.from).or_else(|| {
-                let mut pt = POINT::default();
-                unsafe {
-                    GetCursorPos(&mut pt).ok()?;
-                    let _ = ScreenToClient(hwnd, &mut pt);
-                }
-                place(s, pt.x, pt.y, true)
-            });
+            // A new one starts where the cursor is, like a finger put down
+            // there: only over the picture (the touchpad reports come
+            // wherever the cursor is, other windows included).
+            let from = s.swipe.as_ref().map(|w| w.from).or_else(|| cursor_on_picture(s, hwnd));
             let Some(from) = from else { return };
             s.swipe = Some(PadSwipe { ids, at, from, moved, sent: Instant::now() });
         }
     }
+}
+
+/// Where the cursor is on the picture, if it's over it and nothing else
+/// (another window, this one's title bar) is in the way.
+fn cursor_on_picture(s: &State, hwnd: HWND) -> Option<(u16, u16)> {
+    let mut pt = POINT::default();
+    unsafe {
+        GetCursorPos(&mut pt).ok()?;
+        let under = WindowFromPoint(pt);
+        if under.is_invalid() || GetAncestor(under, GA_ROOT) != GetAncestor(hwnd, GA_ROOT) {
+            return None;
+        }
+        let _ = ScreenToClient(hwnd, &mut pt);
+    }
+    place(s, pt.x, pt.y, false)
 }
 
 /// A drag or scroll may go out now (`MOVE_EVERY`).
@@ -984,8 +996,17 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
                 let (x, y) = s.down.take()?;
                 send(s, Input::Touch { action: TouchAction::Cancel, pointer: MOUSE, x, y });
             }
-            WM_RBUTTONUP => send(s, Input::Key(Key::Back, 0)),
-            WM_MBUTTONUP => send(s, Input::Key(Key::Home, 0)),
+            // Like a click: on the phone's picture, not the bars around it.
+            WM_RBUTTONUP => {
+                let (x, y) = client_point(lp);
+                place(s, x, y, false)?;
+                send(s, Input::Key(Key::Back, 0));
+            }
+            WM_MBUTTONUP => {
+                let (x, y) = client_point(lp);
+                place(s, x, y, false)?;
+                send(s, Input::Key(Key::Home, 0));
+            }
             WM_XBUTTONUP => {
                 let key = if (wp.0 >> 16) & 0xFFFF == XBUTTON1 as usize { Key::Back } else { Key::Recents };
                 send(s, Input::Key(key, 0));
@@ -1012,7 +1033,8 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
                 unsafe {
                     let _ = ScreenToClient(hwnd, &mut pt);
                 }
-                let (x, y) = place(s, pt.x, pt.y, true)?;
+                // Over the black bars or the title bar it isn't the phone's.
+                let (x, y) = place(s, pt.x, pt.y, false)?;
                 // Positive: away from the user (vertical), right (horizontal).
                 let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
                 if delta % 120 != 0 {

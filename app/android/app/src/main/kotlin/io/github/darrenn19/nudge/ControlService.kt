@@ -72,11 +72,17 @@ class ControlService : AccessibilityService() {
          * finger may trail the mouse. A finger that doesn't move (a tap's
          * lift, a held finger) takes 1 ms.
          */
-        private const val MIN_SEGMENT_MS = 4L
-        private const val MAX_SEGMENT_MS = 12L
+        private const val MIN_SEGMENT_MS = 3L
+        private const val MAX_SEGMENT_MS = 8L // was 12: the finger trailed the mouse noticeably
 
         /** A new touch's first stretch (its moves already waiting), ms. */
-        private const val FIRST_SEGMENT_MS = 8L
+        private const val FIRST_SEGMENT_MS = 5L
+
+        /**
+         * Touchpad swipes move the phone's finger this much farther than the
+         * fingers moved on the pad: exactly 1:1 felt slow on a phone screen.
+         */
+        private const val SWIPE_GAIN = 1.2f
 
 
         /**
@@ -86,8 +92,8 @@ class ControlService : AccessibilityService() {
          */
         private const val ACTIVE_MS = 300L
 
-        /** A touchpad swipe starts at least this share of the screen from its edges (room to move). */
-        private const val PAN_START_MARGIN = 0.2f
+        /** A touchpad swipe starts at least this share of the screen from the edge it moves toward (room to move). */
+        private const val PAN_START_MARGIN = 0.05f
 
         /** Without word from the PC that the fingers left the touchpad, a swipe ends after this long without input. */
         private const val PAN_IDLE_MS = 400L
@@ -454,7 +460,7 @@ class ControlService : AccessibilityService() {
         val dm = resources.displayMetrics
         // Pixels per mm on this screen (its real density; the rounded one if that's implausible).
         val dpi = ((dm.xdpi + dm.ydpi) / 2).takeIf { it in 100f..1000f } ?: dm.densityDpi.toFloat()
-        val perMm = dpi / 25.4f
+        val perMm = dpi / 25.4f * SWIPE_GAIN
         onPan(x, y, dxMm * perMm / width, dyMm * perMm / height, exact = true)
     }
 
@@ -469,11 +475,19 @@ class ControlService : AccessibilityService() {
         val now = SystemClock.uptimeMillis()
         if (!scrolling) {
             measure()
-            // Where the pointer is, but with room to move: a swipe started
-            // by an edge would reach it at once and stop there.
+            // Exactly where the pointer is, as a finger put down there (a
+            // side card in Recents gets the swipe, not the one in front).
+            // Only a start right by the edge it's heading for moves off it a
+            // little: it would reach the edge at once and stop there.
+            fun room(p: Float, toward: Float, size: Float) = when {
+                toward < 0 -> p.coerceAtLeast(size * PAN_START_MARGIN)
+                toward > 0 -> p.coerceAtMost(size * (1 - PAN_START_MARGIN))
+                else -> p
+            }
+            val vertical = Math.abs(fy * height) >= Math.abs(fx * width)
             scrollFrom = at(
-                (x * (width - 1)).coerceIn(width * PAN_START_MARGIN, width * (1 - PAN_START_MARGIN)),
-                (y * (height - 1)).coerceIn(height * PAN_START_MARGIN, height * (1 - PAN_START_MARGIN)),
+                room(x * (width - 1), if (vertical) 0f else fx, width),
+                room(y * (height - 1), if (vertical) fy else 0f, height),
             )
             scrollAt = scrollFrom
             scrolling = true

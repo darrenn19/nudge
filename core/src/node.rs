@@ -37,9 +37,11 @@ use crate::transfer::{
 };
 use crate::{DEFAULT_PORT, Error, Result, Tls};
 
+mod check;
 mod mirror;
 mod paths;
 mod web;
+pub use check::LinkCheck;
 pub use mirror::{MirrorInfo, MirrorRole};
 pub use paths::HotspotInfo;
 pub use web::WEB_PORT;
@@ -567,6 +569,8 @@ struct Shared {
     mirrors: Mutex<mirror::Mirrors>,
     /// The app says this device is locked: its screen is never shared.
     screen_locked: std::sync::atomic::AtomicBool,
+    /// A transfer started: wakes the progress loop, which sleeps otherwise.
+    transfer_started: tokio::sync::Notify,
 }
 
 /// How incoming files are treated right now. The app sets it from things
@@ -1016,6 +1020,7 @@ impl Node {
             refresher: std::sync::OnceLock::new(),
             mirrors: Mutex::default(),
             screen_locked: std::sync::atomic::AtomicBool::new(false),
+            transfer_started: tokio::sync::Notify::new(),
         });
 
         let mut tasks = vec![
@@ -2152,6 +2157,7 @@ impl Shared {
                 told_pending: false,
             },
         );
+        self.transfer_started.notify_one();
         progress
     }
 
@@ -3260,7 +3266,15 @@ async fn network_loop(shared: Arc<Shared>) {
 
 async fn progress_loop(shared: Arc<Shared>) {
     let mut tick = tokio::time::interval(PROGRESS_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        // Nothing moving: sleep until a transfer starts, rather than waking
+        // the CPU four times a second for good (a phone's battery and Doze
+        // notice). `notify_one` keeps a permit, so a start isn't missed.
+        if shared.state().active.is_empty() {
+            shared.transfer_started.notified().await;
+            tick.reset();
+        }
         tick.tick().await;
         let now = Instant::now();
         let updates: Vec<NodeEvent> = shared
@@ -3613,6 +3627,20 @@ mod tests {
 
     /// A disconnected device stays paired but is refused; reconnecting
     /// lets it send again, with no new pairing. Unpairing clears it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn checks_the_link_to_a_paired_device() {
+        let ((laptop, _le, _ld), (phone, _pe, _pd)) = paired_pair().await;
+        let check = laptop.check_link(&phone.fingerprint()).await.unwrap();
+        assert!(!check.round_trips.is_empty() && check.round_trips.len() <= 5);
+        assert!(check.round_trips.windows(2).all(|w| w[0] <= w[1]));
+        assert!(check.median() < Duration::from_secs(1));
+        assert!(check.expected > 0.0);
+        assert!(check.measured.is_empty(), "no transfers measured yet");
+        // Strangers aren't checked.
+        let (stranger, _se, _sd) = start("Stranger", free_udp_port(), free_udp_port()).await;
+        assert!(laptop.check_link(&stranger.fingerprint()).await.is_err());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn disconnected_devices_are_refused_until_reconnected() {
         let ((laptop, mut laptop_events, laptop_dir), (phone, _phone_events, _phone_dir)) =

@@ -117,26 +117,47 @@ const _spring = Motion.settle;
 /// so everything ambient moves in the same frames. It runs only while
 /// something listens.
 class _AmbientClock extends ChangeNotifier {
+  _AmbientClock() {
+    // Hidden (in the tray, minimised, or the phone's app in the background):
+    // nothing to draw, so don't tick.
+    AppLifecycleListener(
+      onStateChange: (state) {
+        _visible = state == AppLifecycleState.resumed || state == AppLifecycleState.inactive;
+        _run();
+      },
+    );
+  }
+
   static const _interval = Duration(milliseconds: 66);
   final _watch = Stopwatch()..start();
   Timer? _timer;
   int _listeners = 0;
+  bool _visible = true;
 
   double get seconds => _watch.elapsedMicroseconds / 1e6;
+
+  void _run() {
+    final want = _visible && _listeners > 0;
+    if (want && _timer == null) {
+      _timer = Timer.periodic(_interval, (_) => notifyListeners());
+    } else if (!want) {
+      _timer?.cancel();
+      _timer = null;
+    }
+  }
 
   @override
   void addListener(VoidCallback listener) {
     super.addListener(listener);
-    if (_listeners++ == 0) _timer = Timer.periodic(_interval, (_) => notifyListeners());
+    _listeners++;
+    _run();
   }
 
   @override
   void removeListener(VoidCallback listener) {
     super.removeListener(listener);
-    if (--_listeners == 0) {
-      _timer?.cancel();
-      _timer = null;
-    }
+    _listeners--;
+    _run();
   }
 }
 
@@ -430,11 +451,15 @@ class GlassIconButton extends StatelessWidget {
     required this.onTap,
     required this.tooltip,
     this.dot = false,
+    this.iconColor,
   });
 
   final IconData icon;
   final VoidCallback onTap;
   final String tooltip;
+
+  /// The icon's colour, if not the usual text colour.
+  final Color? iconColor;
 
   /// A small dot in the corner: something's happening.
   final bool dot;
@@ -452,7 +477,11 @@ class GlassIconButton extends StatelessWidget {
               radius: 22,
               child: SizedBox.square(
                 dimension: 44,
-                child: Icon(icon, size: 20, color: Palette.text),
+                child: TweenAnimationBuilder<Color?>(
+                  tween: ColorTween(end: iconColor ?? Palette.text),
+                  duration: const Duration(milliseconds: 400),
+                  builder: (context, color, _) => Icon(icon, size: 20, color: color),
+                ),
               ),
             ),
             Positioned(
@@ -874,8 +903,29 @@ class ProgressRing extends StatefulWidget {
 }
 
 class _ProgressRingState extends State<ProgressRing> with SingleTickerProviderStateMixin {
-  late final _spin = AnimationController(vsync: this, duration: const Duration(milliseconds: 1400))
-    ..repeat();
+  late final _spin = AnimationController(vsync: this, duration: const Duration(milliseconds: 1400));
+
+  /// Spins only while the amount is unknown: a running controller asks for
+  /// a new frame every vsync, even with nothing on screen using it.
+  void _spinIfUnknown() {
+    if (widget.value == null) {
+      if (!_spin.isAnimating) _spin.repeat();
+    } else {
+      _spin.stop();
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _spinIfUnknown();
+  }
+
+  @override
+  void didUpdateWidget(ProgressRing old) {
+    super.didUpdateWidget(old);
+    _spinIfUnknown();
+  }
 
   @override
   void dispose() {

@@ -90,6 +90,8 @@ Over Wi-Fi the gap widens: each file sent on its own also waits several network 
 
 ## Screen mirroring latency spike (mirroring step 1)
 
+The spike (`spikes/mirror-latency` on the PC, a debug-only "Mirror spike" app on the phone) was removed on 2026-11-20 once its settings were in the real app; its code is in git history (commit 9ee930d and earlier).
+
 2026-10-27, uncommitted, Galaxy S24 (SM-S921W, Snapdragon) → this Windows PC, `spikes/mirror-latency`.
 Phone: MediaProjection → hardware H.264 (Baseline, low-latency mode, 10 Mbit/s target, 880×1904, 60 fps max) → plain UDP.
 PC: software decode (openh264), on the same thread that draws the window. Content: the spike's clock screen, then Instagram video and scrolling.

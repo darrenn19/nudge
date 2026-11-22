@@ -29,3 +29,6 @@ Thumbs.db
 spikes/*/target/
 spikes/*/*.csv
 spikes/*/snap-*.png
+
+# Personal planning notes
+/CLAUDE.md

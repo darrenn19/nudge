@@ -14,6 +14,7 @@ import '../controller.dart';
 import '../format.dart';
 import '../platform.dart';
 import '../src/rust/api/nudge.dart';
+import 'connection.dart';
 import 'pair.dart';
 import 'send_sheet.dart';
 import 'style.dart';
@@ -812,6 +813,12 @@ class _HomeScreenState extends State<HomeScreen> {
                       tooltip: 'Activity',
                       dot: running.isNotEmpty,
                       onTap: () => showActivity(context, controller),
+                    ),
+                    const SizedBox(width: 10),
+                    GlassIconButton(
+                      icon: CupertinoIcons.wifi,
+                      tooltip: 'Connection',
+                      onTap: () => showConnection(context, controller),
                     ),
                     const Spacer(),
                     GlassIconButton(

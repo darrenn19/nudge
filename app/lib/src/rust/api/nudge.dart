@@ -11,7 +11,7 @@ part 'nudge.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `deliver`, `into_outgoing`, `mirror_title`, `parse_id`, `route_name`, `running_core`, `runtime`, `set_native`, `start_core`, `take_early`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Core`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<NudgeApp>>
 abstract class NudgeApp implements RustOpaqueInterface {
@@ -34,6 +34,10 @@ abstract class NudgeApp implements RustOpaqueInterface {
   /// Stop a transfer, and the rest of its send. The other device is told
   /// and deletes what arrived. False if it isn't running any more.
   bool cancelTransfer({required PlatformInt64 id});
+
+  /// Time a few round trips to a paired device and say which path it's
+  /// on, with the speeds measured to it before. Under a second normally.
+  Future<LinkReport> checkLink({required String deviceId});
 
   String deviceId();
 
@@ -419,6 +423,56 @@ class DeviceInfo {
           connected == other.connected;
 }
 
+/// The path to a paired device right now (`NudgeApp::check_link`).
+class LinkReport {
+  /// "usb", "wired", "hotspot", "wifi" or "other".
+  final String path;
+
+  /// The device's address on that path.
+  final String address;
+
+  /// Request-to-reply times, milliseconds, fastest first.
+  final Float64List roundTripsMs;
+
+  /// Bytes per second a transfer over `path` should reach: measured
+  /// before, or else a modest guess (`speed_measured` says which).
+  final double expectedSpeed;
+  final bool speedMeasured;
+
+  /// Speeds measured on each path to it before, fastest first.
+  final List<PathSpeed> measured;
+
+  const LinkReport({
+    required this.path,
+    required this.address,
+    required this.roundTripsMs,
+    required this.expectedSpeed,
+    required this.speedMeasured,
+    required this.measured,
+  });
+
+  @override
+  int get hashCode =>
+      path.hashCode ^
+      address.hashCode ^
+      roundTripsMs.hashCode ^
+      expectedSpeed.hashCode ^
+      speedMeasured.hashCode ^
+      measured.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is LinkReport &&
+          runtimeType == other.runtimeType &&
+          path == other.path &&
+          address == other.address &&
+          roundTripsMs == other.roundTripsMs &&
+          expectedSpeed == other.expectedSpeed &&
+          speedMeasured == other.speedMeasured &&
+          measured == other.measured;
+}
+
 /// A screen-mirroring session running.
 class MirrorSession {
   final PlatformInt64 id;
@@ -465,6 +519,26 @@ class OpenFile {
           runtimeType == other.runtimeType &&
           fd == other.fd &&
           name == other.name;
+}
+
+class PathSpeed {
+  final String path;
+
+  /// Bytes per second.
+  final double speed;
+
+  const PathSpeed({required this.path, required this.speed});
+
+  @override
+  int get hashCode => path.hashCode ^ speed.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PathSpeed &&
+          runtimeType == other.runtimeType &&
+          path == other.path &&
+          speed == other.speed;
 }
 
 /// The pairing code this device shows (`NudgeApp::start_pairing`).

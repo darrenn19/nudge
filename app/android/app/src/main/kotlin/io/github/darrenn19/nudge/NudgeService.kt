@@ -16,8 +16,10 @@ import androidx.core.content.ContextCompat
  * Keeps Nudge running so files arrive without the app open: the Rust core
  * listens for paired devices, and each arrival shows a notification.
  * Android only lets an app stay running in the background with an ongoing
- * notification; this one is quiet ("Ready to receive", minimised) and turns
- * into the progress bar while files move.
+ * notification; this one is minimised and posted once, when the service
+ * starts. Progress has its own notification ([Notifications.PROGRESS_ID]),
+ * so finishing a transfer never brings this one back (re-posting it after
+ * every send made the shade redraw and, once dismissed, it kept returning).
  *
  * Started when the app opens and at boot ([BootReceiver]). Does no transfer
  * work itself.
@@ -32,7 +34,7 @@ class NudgeService : Service() {
             0
         }
         try {
-            ServiceCompat.startForeground(this, Notifications.SERVICE_ID, current(this), type)
+            ServiceCompat.startForeground(this, Notifications.SERVICE_ID, Notifications.ready(this), type)
             running = true
             ClipWatch.serviceStarted(this)
         } catch (e: Exception) {
@@ -51,10 +53,7 @@ class NudgeService : Service() {
         super.onDestroy()
     }
 
-    private class Progress(val title: String, val text: String, val percent: Int, val ids: LongArray)
-
     companion object {
-        @Volatile private var progress: Progress? = null
         @Volatile private var running = false
         private var wakeLock: PowerManager.WakeLock? = null
         private var wifiLock: WifiManager.WifiLock? = null
@@ -83,30 +82,20 @@ class NudgeService : Service() {
         /** Files are moving: show progress, and keep the CPU and Wi-Fi awake. */
         /** [ids]: the transfers shown, which its Cancel stops. */
         fun showProgress(context: Context, title: String, text: String, percent: Int, ids: LongArray) {
-            progress = Progress(title, text, percent, ids)
             holdLocks(context)
-            if (running) {
-                Notifications.notify(context, Notifications.SERVICE_ID, current(context))
-            } else {
-                start(context)
-                // Shown even if the service couldn't start.
-                Notifications.notify(context, Notifications.SERVICE_ID, current(context))
-            }
+            start(context)
+            // Shown even if the service couldn't start.
+            Notifications.notify(
+                context,
+                Notifications.PROGRESS_ID,
+                Notifications.progress(context, title, text, percent, ids),
+            )
         }
 
-        /** Nothing moving: back to "Ready to receive". */
+        /** Nothing moving: the progress notification goes. */
         fun idle(context: Context) {
-            progress = null
-            if (running) {
-                Notifications.notify(context, Notifications.SERVICE_ID, current(context))
-            } else {
-                Notifications.cancel(context, Notifications.SERVICE_ID)
-            }
+            Notifications.cancel(context, Notifications.PROGRESS_ID)
         }
-
-        private fun current(context: Context) = progress?.let {
-            Notifications.progress(context, it.title, it.text, it.percent, it.ids)
-        } ?: Notifications.ready(context)
 
         /**
          * With the screen off, the CPU sleeps and Wi-Fi drops to power-save,
