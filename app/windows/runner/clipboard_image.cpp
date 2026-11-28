@@ -198,6 +198,36 @@ bool IsPng(const std::vector<uint8_t>& image) {
          memcmp(image.data(), kSignature, sizeof(kSignature)) == 0;
 }
 
+// Phone cameras store a photo as the sensor saw it and tag which way up it
+// goes (EXIF orientation); GDI+ ignores the tag, so a portrait photo pasted
+// lying on its side. Turn the pixels the way the tag says, and drop it.
+void ApplyOrientation(Gdiplus::Bitmap& bitmap) {
+  constexpr PROPID kOrientation = 0x0112;  // PropertyTagOrientation
+  UINT size = bitmap.GetPropertyItemSize(kOrientation);
+  if (size < sizeof(Gdiplus::PropertyItem)) return;
+  std::vector<uint8_t> buffer(size);
+  auto* item = reinterpret_cast<Gdiplus::PropertyItem*>(buffer.data());
+  if (bitmap.GetPropertyItem(kOrientation, size, item) != Gdiplus::Ok || !item->value ||
+      item->length < sizeof(USHORT)) {
+    return;
+  }
+  Gdiplus::RotateFlipType turn;
+  switch (*static_cast<const USHORT*>(item->value)) {
+    case 2: turn = Gdiplus::RotateNoneFlipX; break;
+    case 3: turn = Gdiplus::Rotate180FlipNone; break;
+    case 4: turn = Gdiplus::RotateNoneFlipY; break;
+    case 5: turn = Gdiplus::Rotate90FlipX; break;
+    case 6: turn = Gdiplus::Rotate90FlipNone; break;
+    case 7: turn = Gdiplus::Rotate270FlipX; break;
+    case 8: turn = Gdiplus::Rotate270FlipNone; break;
+    default: return;  // 1: already upright
+  }
+  if (bitmap.RotateFlip(turn) == Gdiplus::Ok) {
+    // A PNG made from it mustn't carry the tag and be turned twice.
+    bitmap.RemovePropertyItem(kOrientation);
+  }
+}
+
 // One format of the offered image, in memory the clipboard can own.
 HGLOBAL Render(UINT format) {
   if (offered.empty() || !StartGdiplus()) return nullptr;
@@ -208,6 +238,7 @@ HGLOBAL Render(UINT format) {
   {
     Gdiplus::Bitmap bitmap(stream);
     if (bitmap.GetLastStatus() == Gdiplus::Ok) {
+      ApplyOrientation(bitmap);
       if (format == CF_DIB) {
         out = ToDib(bitmap);
       } else if (format == PngFormat()) {

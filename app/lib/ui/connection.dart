@@ -400,7 +400,12 @@ class _Stats extends StatelessWidget {
 }
 
 class _Stat extends StatelessWidget {
-  const _Stat({required this.label, required this.value, required this.detail, required this.health});
+  const _Stat({
+    required this.label,
+    required this.value,
+    required this.detail,
+    required this.health,
+  });
 
   final String label;
   final String value;

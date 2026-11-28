@@ -39,7 +39,11 @@ pub async fn bench(
         receive(Session::accept(stream, config).await?).await
     } else if let Some(to) = to {
         let tls = super::load_tls(identity_dir)?;
-        let addr = if to.contains(':') { to } else { format!("{to}:{port}") };
+        let addr = if to.contains(':') {
+            to
+        } else {
+            format!("{to}:{port}")
+        };
         let tcp = TcpStream::connect(&addr)
             .await
             .with_context(|| format!("couldn't connect to {addr}"))?;
@@ -198,13 +202,22 @@ async fn receive(mut session: Session) -> Result<()> {
         r.key_requests,
     );
     if st.rejected_packets > 0 {
-        println!("{} packets rejected (failed decryption, replayed, or too far out of order)", st.rejected_packets);
+        println!(
+            "{} packets rejected (failed decryption, replayed, or too far out of order)",
+            st.rejected_packets
+        );
     }
     if st.dropped_on_purpose > 0 {
-        println!("{} fragments dropped on purpose (--drop)", st.dropped_on_purpose);
+        println!(
+            "{} fragments dropped on purpose (--drop)",
+            st.dropped_on_purpose
+        );
     }
     if let Some(rtt) = st.clock_rtt_us {
-        println!("clock sync: best ping {:.2} ms (error at most half that)", rtt as f64 / 1000.0);
+        println!(
+            "clock sync: best ping {:.2} ms (error at most half that)",
+            rtt as f64 / 1000.0
+        );
     }
     print_paths(&st);
     Ok(())
@@ -226,7 +239,12 @@ fn print_paths(st: &Stats) {
 
 fn describe_path(p: Option<&nudge_core::realtime::PathInfo>) -> String {
     match p {
-        Some(p) => format!("{} via {} (rtt {:.2} ms)", p.remote, p.kind.name(), p.rtt_us as f64 / 1000.0),
+        Some(p) => format!(
+            "{} via {} (rtt {:.2} ms)",
+            p.remote,
+            p.kind.name(),
+            p.rtt_us as f64 / 1000.0
+        ),
         None => "none".into(),
     }
 }

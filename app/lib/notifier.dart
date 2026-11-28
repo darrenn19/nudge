@@ -137,13 +137,17 @@ class TransferNotifier {
     _idle = null;
     _showing = true;
 
-    final size = running.fold<int>(0, (sum, t) => sum + t.size);
-    final bytes = running.fold<int>(0, (sum, t) => sum + t.bytes);
-    final speed = running.fold<double>(0, (sum, t) => sum + t.bytesPerSec);
+    // Whole sends: files already done still count, so the bar doesn't fall
+    // back each time one finishes.
+    final groups = onScreen ? <TransferGroup>[] : controller.liveGroups();
+    final size = groups.fold<int>(0, (sum, g) => sum + g.size);
+    final bytes = groups.fold<int>(0, (sum, g) => sum + g.bytes);
+    final speed = groups.fold<double>(0, (sum, g) => sum + g.bytesPerSec);
+    final files = groups.fold<int>(0, (sum, g) => sum + g.count);
     final incoming = running.every((t) => t.incoming);
     final outgoing = running.every((t) => !t.incoming);
     final String title;
-    if (running.length == 1) {
+    if (files == 1) {
       final t = running.single;
       final peer = controller.deviceById(t.deviceId)?.name;
       final verb = t.incoming ? 'Receiving' : 'Sending';
@@ -152,11 +156,14 @@ class TransferNotifier {
           : '$verb ${t.fileName} ${t.incoming ? 'from' : 'to'} $peer';
     } else {
       final verb = incoming ? 'Receiving' : (outgoing ? 'Sending' : 'Moving');
-      title = '$verb ${running.length} files';
+      title = '$verb $files files';
     }
     final left = speed > 0 ? Duration(milliseconds: ((size - bytes) / speed * 1000).round()) : null;
     final text = [
-      '${formatSize(bytes)} of ${formatSize(size)}',
+      if (size > 0 && bytes >= size)
+        'Finishing…'
+      else
+        '${formatSize(bytes)} of ${formatSize(size)}',
       if (speed > 0) formatSpeed(speed),
       if (left != null) '${formatDuration(left)} left',
     ].join(' · ');

@@ -47,6 +47,21 @@ object Background : Core.Listener {
     }
 
     private val transfers = LinkedHashMap<Long, Transfer>()
+
+    /**
+     * Files finished while others were still moving: they still count, so
+     * the bar doesn't fall back each time one of a send's files finishes.
+     * Cleared once nothing moves.
+     */
+    private var runFiles = 0
+    private var runBytes = 0L
+
+    private fun finished(t: Transfer) {
+        if (t.active && transfers.values.any { it.active }) {
+            runFiles++
+            runBytes += t.size
+        }
+    }
     private var names = mapOf<String, String>()
     private var showing = false
     private var holding = false
@@ -78,6 +93,7 @@ object Background : Core.Listener {
                 it.speed = if (it.speed == 0.0) speed else it.speed * 0.6 + speed * 0.4
             }
             "done" -> transfers.remove(id)?.let { t ->
+                finished(t)
                 if (t.incoming) received(e.getString("path"), name(t.device), t.name)
             }
             "failed" -> transfers.remove(id)
@@ -189,6 +205,10 @@ object Background : Core.Listener {
         holding = running.isNotEmpty()
         // On screen the app shows progress itself.
         val shown = if (inFront) emptyList() else running
+        if (running.isEmpty()) {
+            runFiles = 0
+            runBytes = 0
+        }
         if (shown.isEmpty()) {
             // Multi-file sends have a short gap between files; don't flicker.
             main.removeCallbacks(idle)
@@ -197,10 +217,11 @@ object Background : Core.Listener {
         }
         main.removeCallbacks(idle)
         showing = true
-        val size = shown.sumOf { it.size }
-        val bytes = shown.sumOf { it.bytes }
+        val size = shown.sumOf { it.size } + runBytes
+        val bytes = shown.sumOf { it.bytes } + runBytes
         val speed = shown.sumOf { it.speed }
-        val title = if (shown.size == 1) {
+        val files = shown.size + runFiles
+        val title = if (files == 1) {
             val t = shown.single()
             "${if (t.incoming) "Receiving" else "Sending"} ${t.name} ${if (t.incoming) "from" else "to"} ${name(t.device)}"
         } else {
@@ -209,10 +230,10 @@ object Background : Core.Listener {
                 shown.none { it.incoming } -> "Sending"
                 else -> "Moving"
             }
-            "$verb ${shown.size} files"
+            "$verb $files files"
         }
         val text = buildList {
-            add("${formatSize(bytes)} of ${formatSize(size)}")
+            add(if (size > 0 && bytes >= size) "Finishing…" else "${formatSize(bytes)} of ${formatSize(size)}")
             if (speed > 0) {
                 add("${formatSize(speed.toLong())}/s")
                 add("${formatDuration(((size - bytes) / speed).toLong())} left")

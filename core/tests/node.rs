@@ -353,7 +353,11 @@ async fn receiver_is_asked_once_per_send() {
     let mut phone = start("Phone", udp_b, udp_a).await;
     wait_until_seen(&mut phone, &laptop).await;
     wait_until_seen(&mut laptop, &phone).await;
-    phone.node.pair(&laptop.node.start_pairing().qr).await.unwrap();
+    phone
+        .node
+        .pair(&laptop.node.start_pairing().qr)
+        .await
+        .unwrap();
     let to = laptop.node.fingerprint();
     let from = phone.node.fingerprint();
 
@@ -482,7 +486,12 @@ async fn typed_digits_pair_after_a_yes() {
     let typed = format!("{} {}", &shown[..3], &shown[3..]);
     let (asked, ()) = tokio::join!(phone.node.pair(&typed), async {
         let (id, name, code) = wait_for(&mut laptop.events, |e| match e {
-            NodeEvent::PairAsked { id, device_name, code, .. } => Some((*id, device_name.clone(), code.clone())),
+            NodeEvent::PairAsked {
+                id,
+                device_name,
+                code,
+                ..
+            } => Some((*id, device_name.clone(), code.clone())),
             _ => None,
         })
         .await;
@@ -506,7 +515,13 @@ async fn typed_digits_pair_after_a_yes() {
         laptop.node.answer_pair(id, true);
     });
     assert_eq!(asked.unwrap().device_name, "Laptop");
-    assert!(laptop.node.peers().iter().any(|p| p.paired && p.device_name == "Phone"));
+    assert!(
+        laptop
+            .node
+            .peers()
+            .iter()
+            .any(|p| p.paired && p.device_name == "Phone")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -523,7 +538,10 @@ async fn typed_digits_stop_working_after_wrong_tries() {
         let err = phone.node.pair(&wrong).await.unwrap_err();
         assert!(matches!(err, Error::WrongPairingCode), "{err:?}");
     }
-    wait_for(&mut laptop.events, |e| matches!(e, NodeEvent::PairingClosed).then_some(())).await;
+    wait_for(&mut laptop.events, |e| {
+        matches!(e, NodeEvent::PairingClosed).then_some(())
+    })
+    .await;
     // Even the right digits don't work now.
     let err = phone.node.pair(&shown).await.unwrap_err();
     assert!(matches!(err, Error::NoDeviceWithCode), "{err:?}");
@@ -597,7 +615,11 @@ async fn sender_sees_pending_and_the_other_sides_setting() {
     let mut phone = start("Phone", udp_b, udp_a).await;
     wait_until_seen(&mut phone, &laptop).await;
     wait_until_seen(&mut laptop, &phone).await;
-    phone.node.pair(&laptop.node.start_pairing().qr).await.unwrap();
+    phone
+        .node
+        .pair(&laptop.node.start_pairing().qr)
+        .await
+        .unwrap();
     let to = laptop.node.fingerprint();
     let from = phone.node.fingerprint();
     let dir = tempfile::tempdir().unwrap();

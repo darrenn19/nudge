@@ -41,11 +41,20 @@ pub(super) const MAX_NACK_LIST: usize = 500;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Message<'a> {
     Ping(u64),
-    Pong { echo: u64, theirs: u64 },
+    Pong {
+        echo: u64,
+        theirs: u64,
+    },
     Fragment(Fragment<'a>),
     /// `None`: the whole frame.
-    Nack { stream: u8, frame: u32, missing: Option<Vec<u16>> },
-    KeyRequest { stream: u8 },
+    Nack {
+        stream: u8,
+        frame: u32,
+        missing: Option<Vec<u16>>,
+    },
+    KeyRequest {
+        stream: u8,
+    },
     Bye,
     Addrs(Vec<std::net::Ipv4Addr>),
 }
@@ -176,7 +185,14 @@ pub(super) fn parse(m: &[u8]) -> Option<Message<'_>> {
             let n = (b[0] as usize).min(MAX_ADDRS).min((b.len() - 1) / 4);
             Message::Addrs(
                 (0..n)
-                    .map(|i| std::net::Ipv4Addr::new(b[1 + i * 4], b[2 + i * 4], b[3 + i * 4], b[4 + i * 4]))
+                    .map(|i| {
+                        std::net::Ipv4Addr::new(
+                            b[1 + i * 4],
+                            b[2 + i * 4],
+                            b[3 + i * 4],
+                            b[4 + i * 4],
+                        )
+                    })
                     .collect(),
             )
         }
@@ -191,7 +207,10 @@ mod tests {
     #[test]
     fn round_trips() {
         assert_eq!(parse(&ping(5)), Some(Message::Ping(5)));
-        assert_eq!(parse(&pong(5, 9)), Some(Message::Pong { echo: 5, theirs: 9 }));
+        assert_eq!(
+            parse(&pong(5, 9)),
+            Some(Message::Pong { echo: 5, theirs: 9 })
+        );
         let f = Fragment {
             stream: 2,
             frame: 77,
@@ -204,13 +223,24 @@ mod tests {
         assert_eq!(parse(&fragment(&f)), Some(Message::Fragment(f)));
         assert_eq!(
             parse(&nack(1, 8, Some(&[2, 5]))),
-            Some(Message::Nack { stream: 1, frame: 8, missing: Some(vec![2, 5]) })
+            Some(Message::Nack {
+                stream: 1,
+                frame: 8,
+                missing: Some(vec![2, 5])
+            })
         );
         assert_eq!(
             parse(&nack(1, 8, None)),
-            Some(Message::Nack { stream: 1, frame: 8, missing: None })
+            Some(Message::Nack {
+                stream: 1,
+                frame: 8,
+                missing: None
+            })
         );
-        assert_eq!(parse(&key_request(3)), Some(Message::KeyRequest { stream: 3 }));
+        assert_eq!(
+            parse(&key_request(3)),
+            Some(Message::KeyRequest { stream: 3 })
+        );
         assert_eq!(parse(&bye()), Some(Message::Bye));
         let ips = vec![[192, 168, 49, 1].into(), [10, 0, 0, 7].into()];
         assert_eq!(parse(&addrs(&ips)), Some(Message::Addrs(ips)));

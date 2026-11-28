@@ -157,9 +157,19 @@ pub enum ControlStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
-    Touch { action: TouchAction, pointer: u8, x: u16, y: u16 },
+    Touch {
+        action: TouchAction,
+        pointer: u8,
+        x: u16,
+        y: u16,
+    },
     /// Mouse wheel or touchpad scrolling at a point.
-    Scroll { x: u16, y: u16, dx: i16, dy: i16 },
+    Scroll {
+        x: u16,
+        y: u16,
+        dx: i16,
+        dy: i16,
+    },
     /// A key, with modifiers (`SHIFT` | `CTRL`).
     Key(Key, u8),
     /// Typed text, inserted at the cursor (replacing a selection).
@@ -168,7 +178,12 @@ pub enum Input {
     /// Touchpad scrolling at a point: drag the content by `dx`, `dy` as a
     /// share of the picture (32767 = its whole width or height). Moves the
     /// phone's content as far as the PC's would move, whatever the sizes.
-    Pan { x: u16, y: u16, dx: i16, dy: i16 },
+    Pan {
+        x: u16,
+        y: u16,
+        dx: i16,
+        dy: i16,
+    },
     /// The fingers left the touchpad: the phone's finger lets go at once,
     /// so a quick swipe flings and a slow one stops where it is.
     PanEnd,
@@ -176,7 +191,12 @@ pub enum Input {
     /// `dx`, `dy` (1/100 mm; down and right positive). The shared device's
     /// finger moves as far on its own screen, so a swipe feels as on the
     /// phone. Ends with `PanEnd`.
-    Swipe { x: u16, y: u16, dx: i16, dy: i16 },
+    Swipe {
+        x: u16,
+        y: u16,
+        dx: i16,
+        dy: i16,
+    },
     /// From the shared device: it locked (true) or unlocked. While locked
     /// the session is paused (`realtime::Handle::pause`).
     Locked(bool),
@@ -201,7 +221,10 @@ pub enum Input {
     /// From the shared device: the app in front now, by its ID (Android:
     /// the package, e.g. `com.ea.gp.fifamobile`) and the name its user
     /// knows it by. Sent when it changes; older viewers ignore it.
-    App { id: String, name: String },
+    App {
+        id: String,
+        name: String,
+    },
 }
 
 /// `t`, cut to at most [`MAX_TEXT`] bytes on a character.
@@ -221,7 +244,12 @@ fn cut_to(t: &str, max: usize) -> &str {
 impl Input {
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            Input::Touch { action, pointer, x, y } => {
+            Input::Touch {
+                action,
+                pointer,
+                x,
+                y,
+            } => {
                 let mut m = vec![TOUCH, *action as u8, *pointer];
                 m.extend_from_slice(&x.to_be_bytes());
                 m.extend_from_slice(&y.to_be_bytes());
@@ -305,7 +333,10 @@ impl Input {
                 dx: u16_at(4) as i16,
                 dy: u16_at(6) as i16,
             },
-            KEY if !b.is_empty() => Input::Key(Key::from_u8(b[0])?, b.get(1).copied().unwrap_or(0) & (SHIFT | CTRL)),
+            KEY if !b.is_empty() => Input::Key(
+                Key::from_u8(b[0])?,
+                b.get(1).copied().unwrap_or(0) & (SHIFT | CTRL),
+            ),
             TEXT if b.len() <= MAX_TEXT => Input::Text(String::from_utf8(b.to_vec()).ok()?),
             STATUS if !b.is_empty() => Input::Status(match b[0] {
                 0 => ControlStatus::Unavailable,
@@ -324,7 +355,9 @@ impl Input {
             LOCKED if !b.is_empty() => Input::Locked(b[0] != 0),
             AUDIO if !b.is_empty() => Input::Audio(b[0] != 0),
             RESUMING => Input::Resuming,
-            AUDIO_STAYS if b.len() <= MAX_TEXT => Input::AudioStays(String::from_utf8(b.to_vec()).ok()?),
+            AUDIO_STAYS if b.len() <= MAX_TEXT => {
+                Input::AudioStays(String::from_utf8(b.to_vec()).ok()?)
+            }
             VIEW if b.len() >= 2 => Input::View(u16_at(0)),
             APP if b.len() <= MAX_TEXT => {
                 let zero = b.iter().position(|&c| c == 0)?;
@@ -351,14 +384,34 @@ mod tests {
     #[test]
     fn round_trips() {
         let all = [
-            Input::Touch { action: TouchAction::Down, pointer: 0, x: 0, y: 65535 },
-            Input::Touch { action: TouchAction::Cancel, pointer: 3, x: 1234, y: 4321 },
-            Input::Scroll { x: 10, y: 20, dx: -120, dy: 360 },
+            Input::Touch {
+                action: TouchAction::Down,
+                pointer: 0,
+                x: 0,
+                y: 65535,
+            },
+            Input::Touch {
+                action: TouchAction::Cancel,
+                pointer: 3,
+                x: 1234,
+                y: 4321,
+            },
+            Input::Scroll {
+                x: 10,
+                y: 20,
+                dx: -120,
+                dy: 360,
+            },
             Input::Key(Key::Back, 0),
             Input::Key(Key::Paste, 0),
             Input::Key(Key::Backspace, CTRL),
             Input::Key(Key::LineEnd, SHIFT | CTRL),
-            Input::Pan { x: 1, y: 2, dx: -300, dy: 4000 },
+            Input::Pan {
+                x: 1,
+                y: 2,
+                dx: -300,
+                dy: 4000,
+            },
             Input::PanEnd,
             Input::Mode(GAME),
             Input::Mode(0),
@@ -369,9 +422,20 @@ mod tests {
             Input::AudioStays("soundcore Liberty 5 Pro".into()),
             Input::AudioStays(String::new()),
             Input::View(1400),
-            Input::App { id: "com.ea.gp.fifamobile".into(), name: "FC Mobile".into() },
-            Input::App { id: String::new(), name: String::new() },
-            Input::Swipe { x: 3, y: 4, dx: -250, dy: 1234 },
+            Input::App {
+                id: "com.ea.gp.fifamobile".into(),
+                name: "FC Mobile".into(),
+            },
+            Input::App {
+                id: String::new(),
+                name: String::new(),
+            },
+            Input::Swipe {
+                x: 3,
+                y: 4,
+                dx: -250,
+                dy: 1234,
+            },
             Input::Text("héllo 👋".into()),
             Input::Text(String::new()),
             Input::Status(ControlStatus::NeedsSetup),
@@ -384,7 +448,9 @@ mod tests {
     #[test]
     fn long_text_is_cut_on_a_character() {
         let t = "é".repeat(MAX_TEXT); // 2 bytes each
-        let Some(Input::Text(got)) = Input::parse(&Input::Text(t).encode()) else { panic!() };
+        let Some(Input::Text(got)) = Input::parse(&Input::Text(t).encode()) else {
+            panic!()
+        };
         assert_eq!(got.len(), MAX_TEXT);
         assert!(got.chars().all(|c| c == 'é'));
     }

@@ -23,13 +23,20 @@ async fn sessions(laptop_config: Config, phone_config: Config) -> (Session, Sess
         let (stream, _) = phone.accept(tcp).await.unwrap();
         Session::accept(stream, phone_config).await.unwrap()
     });
-    let (stream, _) = laptop.connect(TcpStream::connect(addr).await.unwrap()).await.unwrap();
+    let (stream, _) = laptop
+        .connect(TcpStream::connect(addr).await.unwrap())
+        .await
+        .unwrap();
     let laptop_session = Session::open(stream, laptop_config).await.unwrap();
     (laptop_session, accepting.await.unwrap())
 }
 
 fn frame_data(i: usize) -> Vec<u8> {
-    let len = if i % 30 == 0 { 60_000 } else { 4_000 + (i * 997) % 20_000 };
+    let len = if i % 30 == 0 {
+        60_000
+    } else {
+        4_000 + (i * 997) % 20_000
+    };
     (0..len).map(|j| (j ^ i) as u8).collect()
 }
 
@@ -114,14 +121,18 @@ async fn closing_one_side_ends_the_other() {
     collect(&mut laptop, 5, |e| matches!(e, Event::PathChanged(Some(_)))).await;
     drop(phone);
     collect(&mut laptop, 5, |e| *e == Event::Closed).await;
-    assert!(laptop.send(OutFrame {
-        stream: 0,
-        data: vec![1],
-        key: true,
-        intra_refresh: false,
-        capture_us: 0,
-    })
-    .is_err() || laptop.next_event().await.is_none());
+    assert!(
+        laptop
+            .send(OutFrame {
+                stream: 0,
+                data: vec![1],
+                key: true,
+                intra_refresh: false,
+                capture_us: 0,
+            })
+            .is_err()
+            || laptop.next_event().await.is_none()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -140,7 +151,10 @@ async fn a_failed_decoder_gets_a_keyframe() {
             capture_us: 0,
         })
         .unwrap();
-    collect(&mut phone, 5, |e| *e == Event::KeyframeRequested { stream: 0 }).await;
+    collect(&mut phone, 5, |e| {
+        *e == Event::KeyframeRequested { stream: 0 }
+    })
+    .await;
 }
 
 /// The TLS connection breaks mid-session (its network went away: a cable
@@ -173,7 +187,10 @@ async fn a_broken_setup_connection_doesnt_end_the_session() {
         let (stream, _) = phone_tls.accept(tcp).await.unwrap();
         Session::accept(stream, Config::default()).await.unwrap()
     });
-    let (stream, _) = laptop_tls.connect(TcpStream::connect(relay_addr).await.unwrap()).await.unwrap();
+    let (stream, _) = laptop_tls
+        .connect(TcpStream::connect(relay_addr).await.unwrap())
+        .await
+        .unwrap();
     let mut laptop = Session::open(stream, Config::default()).await.unwrap();
     let phone = accepting.await.unwrap();
     collect(&mut laptop, 5, |e| matches!(e, Event::PathChanged(Some(_)))).await;
@@ -215,9 +232,24 @@ async fn input_messages_arrive_in_order_on_their_own_stream_despite_loss() {
     collect(&mut laptop, 5, |e| matches!(e, Event::PathChanged(Some(_)))).await;
 
     // A drag: down, 60 moves ~8 ms apart, up.
-    let mut sent = vec![Input::Touch { action: TouchAction::Down, pointer: 0, x: 100, y: 100 }];
-    sent.extend((1..=60).map(|i| Input::Touch { action: TouchAction::Move, pointer: 0, x: 100 + i * 50, y: 100 }));
-    sent.push(Input::Touch { action: TouchAction::Up, pointer: 0, x: 3100, y: 100 });
+    let mut sent = vec![Input::Touch {
+        action: TouchAction::Down,
+        pointer: 0,
+        x: 100,
+        y: 100,
+    }];
+    sent.extend((1..=60).map(|i| Input::Touch {
+        action: TouchAction::Move,
+        pointer: 0,
+        x: 100 + i * 50,
+        y: 100,
+    }));
+    sent.push(Input::Touch {
+        action: TouchAction::Up,
+        pointer: 0,
+        x: 3100,
+        y: 100,
+    });
     sent.push(Input::Text("hi".into()));
     for m in &sent {
         laptop.send_message(input::STREAM, m.encode()).unwrap();
@@ -232,7 +264,13 @@ async fn input_messages_arrive_in_order_on_their_own_stream_despite_loss() {
         }
     })
     .await;
-    assert!(r.is_ok(), "got {} of {}: {:?}", got.len(), sent.len(), phone.stats().received);
+    assert!(
+        r.is_ok(),
+        "got {} of {}: {:?}",
+        got.len(),
+        sent.len(),
+        phone.stats().received
+    );
     assert_eq!(got, sent, "every message, in order");
     assert!(phone.stats().dropped_on_purpose > 0, "loss was simulated");
 }
@@ -255,9 +293,15 @@ async fn input_latency() {
         // SAFETY: no pointers; ends with the test process.
         unsafe { timeBeginPeriod(1) };
     }
-    let losses: Vec<f64> = std::env::var("LOSS").ok().map(|l| vec![l.parse().unwrap()]).unwrap_or(vec![0.0, 2.0, 5.0, 10.0]);
+    let losses: Vec<f64> = std::env::var("LOSS")
+        .ok()
+        .map(|l| vec![l.parse().unwrap()])
+        .unwrap_or(vec![0.0, 2.0, 5.0, 10.0]);
     for loss in losses {
-        let lossy = Config { drop_percent: loss, ..Config::default() };
+        let lossy = Config {
+            drop_percent: loss,
+            ..Config::default()
+        };
         let (mut laptop, phone) = sessions(Config::default(), lossy).await;
         let mut inputs = phone.subscribe(input::STREAM);
         collect(&mut laptop, 5, |e| matches!(e, Event::PathChanged(Some(_)))).await;
@@ -270,23 +314,43 @@ async fn input_latency() {
         let sender = tokio::spawn(async move {
             for i in 0..CLICKS {
                 for action in [TouchAction::Down, TouchAction::Up] {
-                    let m = Input::Touch { action, pointer: 0, x: i as u16, y: 0 };
+                    let m = Input::Touch {
+                        action,
+                        pointer: 0,
+                        x: i as u16,
+                        y: 0,
+                    };
                     laptop.send_message(input::STREAM, m.encode()).unwrap();
-                    tokio::time::sleep(Duration::from_millis(if action == TouchAction::Down { 60 } else { 90 })).await;
+                    tokio::time::sleep(Duration::from_millis(if action == TouchAction::Down {
+                        60
+                    } else {
+                        90
+                    }))
+                    .await;
                 }
             }
             laptop
         });
         let mut delays = Vec::new();
         while delays.len() < CLICKS * 2 {
-            let Ok(Some(f)) = tokio::time::timeout(Duration::from_secs(3), inputs.recv()).await else { break };
+            let Ok(Some(f)) = tokio::time::timeout(Duration::from_secs(3), inputs.recv()).await
+            else {
+                break;
+            };
             let sent = phone.to_local_us(f.capture_us).unwrap();
             delays.push(phone.now_us().saturating_sub(sent));
         }
         let _laptop = sender.await.unwrap();
         delays.sort_unstable();
         let buckets = [2_000u64, 4_000, 9_000, 14_000, u64::MAX];
-        let counts: Vec<usize> = buckets.iter().scan(0u64, |lo, &hi| { let n = delays.iter().filter(|&&d| d >= *lo && d < hi).count(); *lo = hi; Some(n) }).collect();
+        let counts: Vec<usize> = buckets
+            .iter()
+            .scan(0u64, |lo, &hi| {
+                let n = delays.iter().filter(|&&d| d >= *lo && d < hi).count();
+                *lo = hi;
+                Some(n)
+            })
+            .collect();
         println!("  under 2 / 4 / 9 / 14 / more ms: {counts:?}");
         let p = |q: f64| delays[((delays.len() - 1) as f64 * q).round() as usize] as f64 / 1000.0;
         println!(

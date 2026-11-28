@@ -75,10 +75,15 @@ impl Node {
         round_trips.sort();
 
         let kind = shared.path_kind(peer, addr);
-        let mut measured: Vec<(LinkKind, f64)> = [LinkKind::Usb, LinkKind::Wired, LinkKind::Hotspot, LinkKind::Wifi]
-            .into_iter()
-            .filter_map(|k| shared.speeds.measured(peer, k).map(|s| (k, s)))
-            .collect();
+        let mut measured: Vec<(LinkKind, f64)> = [
+            LinkKind::Usb,
+            LinkKind::Wired,
+            LinkKind::Hotspot,
+            LinkKind::Wifi,
+        ]
+        .into_iter()
+        .filter_map(|k| shared.speeds.measured(peer, k).map(|s| (k, s)))
+        .collect();
         measured.sort_by(|a, b| b.1.total_cmp(&a.1));
         Ok(LinkCheck {
             kind,

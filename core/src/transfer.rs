@@ -47,6 +47,21 @@ pub const PARTIAL_SUFFIX: &str = ".nudgepart";
 /// at most this much progress; a dropped connection loses none.
 const CHECKPOINT_CHUNKS: usize = 64;
 
+/// After the last byte goes, how long the receiver has to confirm it (it
+/// verifies, syncs to disk and, for a pack, unpacks first) on top of the
+/// time the bytes still in socket buffers take to get there. A connection
+/// that died quietly at the very end (Wi-Fi blinked, a phone dozed) would
+/// otherwise leave the send at 100% forever; this way it reconnects, and
+/// the receiver says what it has (see `Response::Done` before data).
+const CONFIRM_WAIT: Duration = Duration::from_secs(30);
+
+/// Bytes that can still be on their way after the last write: both ends'
+/// socket buffers and the TLS layer, generously.
+const IN_FLIGHT: f64 = 32e6;
+
+/// The longest the confirmation is waited for, however slow the link.
+const CONFIRM_WAIT_MAX: Duration = Duration::from_secs(180);
+
 /// Timing for a finished transfer.
 #[derive(Debug, Clone, Copy)]
 pub struct TransferStats {
@@ -356,6 +371,9 @@ where
 {
     let start = Instant::now();
     let size = offer.size;
+    // A file sent on its own (no batch) to a receiver that asks its user
+    // gets its answer on this connection, whenever that comes.
+    let single = offer.batch.id == 0;
     offer.write_to(stream).await?;
     let offset = loop {
         match Response::read_from(stream).await? {
@@ -372,8 +390,20 @@ where
             Response::NoAnswer => return Err(Error::NoAnswer),
             Response::NotPaired => return Err(Error::NotTrustedByPeer),
             Response::Cancelled => return Err(Error::CancelledThere),
-            Response::Done | Response::Held => {
-                return Err(Error::Protocol("unexpected answer before data"));
+            // It's all there already: this is a retry after the reply to
+            // the last byte was lost.
+            done @ (Response::Done | Response::Held) => {
+                progress.set(size);
+                if done == Response::Held {
+                    progress.mark_held();
+                } else {
+                    progress.mark_accepted();
+                }
+                return Ok(TransferStats {
+                    bytes: 0,
+                    resumed_from: size,
+                    elapsed: start.elapsed(),
+                });
             }
         }
     };
@@ -409,8 +439,31 @@ where
         resumed_from: offset,
         elapsed: start.elapsed(),
     };
+    // Some of it may still be in buffers: allow for the slowest it went.
+    let rate = sent as f64 / stats.elapsed.as_secs_f64().max(1e-3);
+    let buffered = if sent == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs_f64((IN_FLIGHT.min(sent as f64) / rate).min(1e5))
+    };
+    let wait = (CONFIRM_WAIT + buffered).min(CONFIRM_WAIT_MAX);
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
-        match Response::read_from(stream).await? {
+        let reply = Response::read_from(stream);
+        let reply = if single && progress.pending() {
+            // Its answer comes on this connection, when its user gives it.
+            reply.await?
+        } else {
+            tokio::time::timeout_at(deadline, reply)
+                .await
+                .map_err(|_| {
+                    Error::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the receiver didn't confirm the end",
+                    ))
+                })??
+        };
+        match reply {
             Response::Done => {
                 progress.mark_accepted();
                 return Ok(stats);

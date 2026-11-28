@@ -938,7 +938,9 @@ pub(crate) fn parse_id(id: &str) -> Result<Fingerprint> {
 }
 
 /// The mirror window's title: the device's name.
-#[cfg(windows)]
+// Not `cfg(windows)`: the bridge generator lists it in a comment, so it must
+// exist on every platform for the generated bindings to match CI's.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn mirror_title(node: &Node, peer: &Fingerprint) -> String {
     node.peers()
         .into_iter()

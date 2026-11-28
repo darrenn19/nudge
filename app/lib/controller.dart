@@ -13,24 +13,51 @@ import 'wifi.dart';
 
 enum TransferState { running, done, failed }
 
+/// What the UI shows about a transfer, or about a whole send of several
+/// files ([TransferGroup]).
+abstract interface class TransferView {
+  bool get incoming;
+  TransferState get state;
+  String? get error;
+  bool get active;
+  bool get awaitingAnswer;
+  bool get waitingForYou;
+  bool get cancelled;
+  bool get cancellable;
+
+  /// Bytes have started moving.
+  bool get started;
+
+  /// Every byte has gone; the other side is confirming it.
+  bool get finishing;
+  double get fraction;
+  String get outcome;
+}
+
 extension DeviceKind on DeviceInfo {
   /// Someone using the web page (see `NudgeApp.startWebShare`), not Nudge.
   bool get isBrowser => platform == 'browser';
 }
 
-class Transfer {
+class Transfer implements TransferView {
   Transfer({
     required this.id,
     required this.deviceId,
     required this.incoming,
     required this.fileName,
     required this.size,
+    required this.group,
     this.peerName,
     this.toBrowser = false,
   });
 
   final int id;
+
+  /// The send (or arrival) it's part of: files of one go share it, and are
+  /// shown as one ([TransferGroup]).
+  final int group;
   final String deviceId;
+  @override
   final bool incoming;
   final String fileName;
   final int size;
@@ -42,10 +69,12 @@ class Transfer {
   /// Sent to a web page. Pages still download only after accepting.
   final bool toBrowser;
 
+  @override
   TransferState state = TransferState.running;
   int bytes = 0;
   double bytesPerSec = 0;
   String? path;
+  @override
   String? error;
   Duration? took;
 
@@ -66,25 +95,41 @@ class Transfer {
   String? route;
 
   /// Outgoing, all there, waiting for the receiver's answer. Nothing is
-  /// moving, so it isn't shown as busy.
+  /// moving, so it isn't shown as busy. (A web page fetches small sends
+  /// while its user decides; bigger ones wait for Accept.)
+  @override
   bool get awaitingAnswer =>
       !incoming &&
       pending &&
       !accepted &&
       state == TransferState.running &&
-      (delivered || toBrowser);
+      (delivered || (toBrowser && bytes == 0));
 
   /// Incoming, all here, waiting for this device's user to accept.
+  @override
   bool get waitingForYou => incoming && delivered && state == TransferState.running;
 
   /// Something is actually happening: bytes moving or about to.
+  @override
   bool get active => state == TransferState.running && !awaitingAnswer && !waitingForYou;
 
-  /// It can be stopped: on its way, or (to a web page) offered and not yet
-  /// accepted. Files waiting for an answer are settled by the answer.
-  bool get cancellable => active || (toBrowser && awaitingAnswer);
+  /// Outgoing, behind other files of its send.
+  bool get queued =>
+      active && !incoming && !toBrowser && bytes == 0 && route == null && !pending && !accepted;
+
+  @override
+  bool get started => bytes > 0;
+
+  @override
+  bool get finishing => active && size > 0 && bytes >= size;
+
+  /// It can be stopped: on its way, or delivered and still waiting for an
+  /// answer (cancelling takes it back).
+  @override
+  bool get cancellable => active || awaitingAnswer;
 
   /// Stopped by this side's user ("cancelled") or the other's.
+  @override
   bool get cancelled => error == 'cancelled' || error == 'they cancelled';
 
   /// How it's travelling, for people: "USB cable", "direct Wi-Fi"...
@@ -97,6 +142,7 @@ class Transfer {
   };
 
   /// What happened, in a word or two, from this side.
+  @override
   String get outcome {
     if (state == TransferState.failed) {
       return switch (error) {
@@ -115,9 +161,12 @@ class Transfer {
     }
     if (awaitingAnswer) return 'Sent · waiting';
     if (state == TransferState.done) return pending ? 'Accepted · delivered' : 'Delivered';
+    if (finishing) return 'Finishing';
+    if (queued) return 'Waiting to send';
     return accepted && pending ? 'Accepted · sending' : 'Sending';
   }
 
+  @override
   double get fraction => size == 0 ? 1 : (bytes / size).clamp(0, 1);
 
   /// Time left at the recent speed, or null while there's no speed yet.
@@ -125,6 +174,95 @@ class Transfer {
     if (bytesPerSec <= 0) return null;
     final secs = (size - bytes) / bytesPerSec;
     return Duration(milliseconds: (secs * 1000).round());
+  }
+}
+
+/// The files of one send (or one arrival from a device), shown as one: one
+/// ring that only moves forward, one line in the status pill.
+class TransferGroup implements TransferView {
+  TransferGroup(this.items) : assert(items.isNotEmpty);
+
+  /// Newest first, as in [NudgeController.transfers].
+  final List<Transfer> items;
+
+  int get id => items.last.group;
+  String get deviceId => items.last.deviceId;
+  String? get peerName => items.last.peerName;
+  int get count => items.length;
+
+  /// "photo.jpg", or "5 files".
+  String get label => count == 1 ? items.single.fileName : '$count files';
+
+  // Files that failed don't count towards how far along it is (unless all did).
+  Iterable<Transfer> get _counted {
+    final ok = items.where((t) => t.state != TransferState.failed);
+    return ok.isEmpty ? items : ok;
+  }
+
+  int get size => _counted.fold(0, (s, t) => s + t.size);
+
+  int get bytes =>
+      _counted.fold(0, (s, t) => s + (t.state == TransferState.done ? t.size : t.bytes));
+
+  double get bytesPerSec => items.where((t) => t.active).fold(0.0, (s, t) => s + t.bytesPerSec);
+
+  /// A route other than Wi-Fi something is moving over ("USB cable").
+  String? get via => items
+      .where((t) => t.active)
+      .map((t) => t.via)
+      .whereType<String>()
+      .where((v) => v != 'Wi-Fi')
+      .firstOrNull;
+
+  @override
+  bool get incoming => items.last.incoming;
+
+  @override
+  TransferState get state {
+    if (items.any((t) => t.state == TransferState.running)) return TransferState.running;
+    if (items.every((t) => t.state == TransferState.failed)) return TransferState.failed;
+    return TransferState.done;
+  }
+
+  Transfer? get _failed => items.where((t) => t.state == TransferState.failed).firstOrNull;
+
+  @override
+  String? get error => state == TransferState.failed ? _failed?.error : null;
+
+  @override
+  bool get active => items.any((t) => t.active);
+
+  @override
+  bool get awaitingAnswer => !active && items.any((t) => t.awaitingAnswer);
+
+  @override
+  bool get waitingForYou => !active && items.any((t) => t.waitingForYou);
+
+  @override
+  bool get cancelled => state == TransferState.failed && items.every((t) => t.cancelled);
+
+  @override
+  bool get cancellable => items.any((t) => t.cancellable);
+
+  @override
+  bool get started => bytes > 0;
+
+  @override
+  bool get finishing => active && size > 0 && bytes >= size;
+
+  @override
+  double get fraction => size == 0 ? 1 : (bytes / size).clamp(0, 1);
+
+  @override
+  String get outcome {
+    if (count == 1) return items.single.outcome;
+    final failed = items.where((t) => t.state == TransferState.failed).length;
+    if (state == TransferState.done && failed > 0) {
+      return '${count - failed} of $count ${incoming ? 'received' : 'sent'}';
+    }
+    if (finishing) return 'Finishing';
+    // Declined, cancelled...: every file the same way.
+    return (_failed ?? items.first).outcome;
   }
 }
 
@@ -427,6 +565,49 @@ class NudgeController extends ChangeNotifier {
   /// Newest first.
   final List<Transfer> transfers = [];
 
+  int _nextGroup = 1;
+
+  /// The group a new transfer joins: the files of one send arrive one
+  /// after another (a send announces all of its files at once; arriving
+  /// files come one by one, with short gaps between).
+  int _groupFor(String deviceId, bool incoming) {
+    final now = DateTime.now();
+    for (final t in transfers) {
+      if (t.deviceId != deviceId || t.incoming != incoming) continue;
+      final recent =
+          t.state == TransferState.running ||
+          (t.finishedAt != null && now.difference(t.finishedAt!) < const Duration(seconds: 4));
+      return recent ? t.group : _nextGroup++;
+    }
+    return _nextGroup++;
+  }
+
+  /// The group of [t], newest file first.
+  TransferGroup groupOf(Transfer t) => TransferGroup([
+    for (final x in transfers)
+      if (x.group == t.group) x,
+  ]);
+
+  /// Groups with something moving, newest first ([device]'s only, if given).
+  List<TransferGroup> liveGroups([String? device]) {
+    final seen = <int>{};
+    return [
+      for (final t in transfers)
+        if (t.active && (device == null || t.deviceId == device) && seen.add(t.group)) groupOf(t),
+    ];
+  }
+
+  /// Stop a whole send (or arrival).
+  void cancelGroup(TransferGroup g) {
+    for (final t in g.items) {
+      if (t.cancellable) {
+        // Stopping one file stops the rest of its send.
+        app.cancelTransfer(id: t.id);
+        return;
+      }
+    }
+  }
+
   final _pairing = StreamController<AppEvent>.broadcast();
 
   /// `Paired` and `PairingClosed` events, for the pairing screen.
@@ -592,6 +773,7 @@ class NudgeController extends ChangeNotifier {
             incoming: incoming,
             fileName: fileName,
             size: size,
+            group: _groupFor(deviceId, incoming),
             peerName: deviceById(deviceId)?.name,
             toBrowser: deviceById(deviceId)?.isBrowser ?? false,
           ),
@@ -600,7 +782,11 @@ class NudgeController extends ChangeNotifier {
       case AppEvent_TransferProgress(:final id, :final bytes, :final bytesPerSec):
         final t = _transfer(id);
         if (t == null) return;
-        t.bytes = bytes;
+        // Only forward: a resume after a path change picks up a little
+        // earlier (the last checked chunk), and that's no news. Back to
+        // nothing is: a web page's early fetch broke, and the file goes
+        // again after Accept.
+        if (bytes == 0 || bytes > t.bytes) t.bytes = bytes;
         // Smooth the speed a little so the ETA doesn't jump around.
         t.bytesPerSec = t.bytesPerSec == 0 ? bytesPerSec : t.bytesPerSec * 0.6 + bytesPerSec * 0.4;
       case AppEvent_TransferDone(:final id, :final path, :final bytes, :final seconds):

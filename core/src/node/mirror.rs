@@ -39,7 +39,11 @@ const ASK_TIMEOUT: Duration = Duration::from_secs(60);
 const UNCLAIMED_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A sharing session paused by the lock ends after this long locked.
-const LOCKED_LIMIT: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(180) };
+const LOCKED_LIMIT: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(180)
+};
 
 /// This device's part in a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +74,11 @@ pub(super) struct Mirrors {
 impl Mirrors {
     /// Sessions running with `peer`.
     pub(super) fn running_with(&self, peer: &Fingerprint) -> Vec<u64> {
-        self.running.iter().filter(|(_, r)| r.peer == *peer).map(|(&id, _)| id).collect()
+        self.running
+            .iter()
+            .filter(|(_, r)| r.peer == *peer)
+            .map(|(&id, _)| id)
+            .collect()
     }
 
     pub(super) fn close(&self, id: u64) {
@@ -133,7 +141,9 @@ impl Node {
         let reply = tokio::time::timeout(ASK_TIMEOUT + Duration::from_secs(5), async {
             loop {
                 match MirrorReply::read_from(&mut stream).await {
-                    Ok(MirrorReply::WaitingForUnlock) => shared.emit(NodeEvent::MirrorWaiting { peer }),
+                    Ok(MirrorReply::WaitingForUnlock) => {
+                        shared.emit(NodeEvent::MirrorWaiting { peer })
+                    }
                     other => return other,
                 }
             }
@@ -222,12 +232,19 @@ impl Node {
             return;
         }
         let mirrors = self.shared.mirrors();
-        for r in mirrors.running.values().filter(|r| r.role == MirrorRole::Sharing) {
+        for r in mirrors
+            .running
+            .values()
+            .filter(|r| r.role == MirrorRole::Sharing)
+        {
             if locked {
                 // Paused first: nothing more gets out from here on.
                 r.handle.pause(Some(LOCKED_LIMIT));
             }
-            let _ = r.handle.send_message(crate::input::STREAM, crate::input::Input::Locked(locked).encode());
+            let _ = r.handle.send_message(
+                crate::input::STREAM,
+                crate::input::Input::Locked(locked).encode(),
+            );
             if !locked {
                 r.handle.pause(None);
             }
@@ -247,7 +264,9 @@ impl Shared {
         let m = self.mirrors();
         m.starting.contains(peer)
             || m.asks.values().any(|(p, _)| p == peer)
-            || m.running.values().any(|r| r.peer == *peer && !r.handle.is_closed())
+            || m.running
+                .values()
+                .any(|r| r.peer == *peer && !r.handle.is_closed())
     }
 
     /// A `Mirror` request from a paired device.
@@ -293,7 +312,12 @@ impl Shared {
             // One question per device at a time: the newest. An older one
             // still open (asked again, or left unanswered) gives way, its
             // requester hearing "busy", rather than blocking every later try.
-            let older: Vec<u64> = mirrors.asks.iter().filter(|(_, (p, _))| *p == peer).map(|(&id, _)| id).collect();
+            let older: Vec<u64> = mirrors
+                .asks
+                .iter()
+                .filter(|(_, (p, _))| *p == peer)
+                .map(|(&id, _)| id)
+                .collect();
             for id in older {
                 mirrors.asks.remove(&id);
                 self.emit(NodeEvent::OfferClosed { id });

@@ -141,9 +141,16 @@ impl LocalNet {
 /// - iPhone and iPad: "Apple Mobile Device Ethernet" (with Apple's drivers).
 fn tethering_driver(description: &str) -> bool {
     let d = description.to_ascii_lowercase();
-    ["remote ndis", "rndis", "usbncm", "usb ncm", "apple mobile device ethernet", "iphone usb"]
-        .iter()
-        .any(|k| d.contains(k))
+    [
+        "remote ndis",
+        "rndis",
+        "usbncm",
+        "usb ncm",
+        "apple mobile device ethernet",
+        "iphone usb",
+    ]
+    .iter()
+    .any(|k| d.contains(k))
 }
 
 /// What kind of path an adapter is, from its name and, where the system
@@ -329,7 +336,11 @@ mod tests {
             "UsbNcm Host Device",
             "Apple Mobile Device Ethernet",
         ] {
-            assert_eq!(classify_adapter("Ethernet 3", Some(driver)), LinkKind::Usb, "{driver}");
+            assert_eq!(
+                classify_adapter("Ethernet 3", Some(driver)),
+                LinkKind::Usb,
+                "{driver}"
+            );
         }
         // A USB Ethernet adapter is just wired; a PCIe card too.
         assert_eq!(

@@ -2,9 +2,10 @@
 //!
 //! While on, the node serves a small web page on the local network. Someone
 //! who scans the QR code opens it, and while the tab stays open they appear
-//! as a device. Files sent to them wait for them to tap Accept, then
-//! download straight from this device. They can send files back from the
-//! same page (the user here accepts or declines each batch), and clipboard
+//! as a device. Files sent to them are offered, and the page fetches them
+//! while its user decides (small enough sends; bigger ones download after
+//! Accept). They can send files back from the same page: they go at once,
+//! and are kept or deleted once the user here accepts or declines. Clipboard
 //! text both ways. A tab is temporary: it's gone soon after the page closes,
 //! and is never paired.
 //!
@@ -26,12 +27,14 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::{BatchKey, Direction, NodeEvent, Outgoing, Shared, Verdict, local_addrs};
-use crate::link::{self, LinkKind};
 use crate::archive::{Archive, Entry};
 use crate::identity::Fingerprint;
+use crate::link::{self, LinkKind};
 use crate::pairing::random_bytes;
 use crate::resume::with_suffix;
-use crate::transfer::{Cancel, CancelledBy, Progress, TransferStats, sanitize_file_name, unique_path};
+use crate::transfer::{
+    Cancel, CancelledBy, Progress, TransferStats, sanitize_file_name, unique_path,
+};
 use crate::{Error, Result};
 
 /// Port for the page; any free port if it's taken.
@@ -43,9 +46,6 @@ const IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// A tab that loses its connection (phone locked, tab in the background)
 /// keeps its place this long.
 const GRACE: Duration = Duration::from_secs(30);
-
-/// How long an offer waits for Accept or Decline.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Keeps the event stream alive, and notices when a tab has gone. It's a
 /// real event, not a comment, so the page sees it: a page that hears
@@ -156,6 +156,13 @@ pub(super) struct Browser {
     allowance: u32,
     /// Its question to the user here, while open.
     asking: Option<BatchKey>,
+    /// Files it may send while that question is open: they arrive at once
+    /// and are held (kept on Accept, deleted on Decline). What's left of it
+    /// becomes `allowance` on Accept.
+    pre_allow: u32,
+    /// The last answer to one of its questions (the question's ID, and the
+    /// word), told again to a tab that reconnects in case it missed it.
+    last_answer: Option<(u64, &'static str)>,
     /// Files it's sending now.
     uploads: HashSet<u64>,
     /// How its recent downloads ended (delivered or not), and the keys of
@@ -178,6 +185,8 @@ impl Browser {
             accepting: HashSet::new(),
             allowance: 0,
             asking: None,
+            pre_allow: 0,
+            last_answer: None,
             uploads: HashSet::new(),
             recent_down: VecDeque::new(),
             recent_up: VecDeque::new(),
@@ -202,7 +211,12 @@ impl Browser {
     /// coming, how recent ones ended, and which uploads were saved. The
     /// page corrects itself from this, whatever it missed.
     fn sync_event(&self) -> String {
-        let owed: Vec<String> = self.downloads.iter().map(Download::summary).collect();
+        let owed: Vec<String> = self
+            .downloads
+            .iter()
+            .filter(|d| d.accepted)
+            .map(Download::summary)
+            .collect();
         let done: Vec<String> = self
             .recent_down
             .iter()
@@ -233,8 +247,15 @@ impl Browser {
         for offer in self.offers.values() {
             self.push("offer", &offer.event);
         }
-        for d in self.downloads.iter().filter(|d| d.streaming.is_none()) {
+        for d in self
+            .downloads
+            .iter()
+            .filter(|d| d.accepted && d.streaming.is_none())
+        {
             self.push("download", &d.event());
+        }
+        if let Some((q, word)) = self.last_answer {
+            self.push("answer", &answer_event(q, word));
         }
     }
 }
@@ -247,9 +268,14 @@ struct Offer {
     answer: oneshot::Sender<Option<bool>>,
 }
 
-/// An accepted send, as the tab downloads it: one download however many
-/// files, so the browser only has to allow one (it holds back a second that
-/// no tap started). Several files go as one zip.
+/// A send to the tab, as it downloads it: one download however many files,
+/// so the browser only has to allow one (it holds back a second that no tap
+/// started). Several files go as one zip.
+///
+/// It's on the list from the moment it's offered: a page fetches small
+/// enough sends into memory while its user decides ("send first, accept
+/// later"), and saves them the moment they accept. Bigger ones wait for
+/// Accept and go to the browser's downloads.
 struct Download {
     /// The send's batch ID (its first file's ID): the page asks for it by
     /// this.
@@ -265,6 +291,12 @@ struct Download {
     attempts: u64,
     /// The request streaming it now, if any.
     streaming: Option<Streaming>,
+    /// The tab's user accepted it.
+    accepted: bool,
+    /// Fetched in full before the answer, and how long that took.
+    ready: Option<Duration>,
+    /// With Accept, the page said it has (or is still fetching) it.
+    page_has: bool,
 }
 
 /// A file in a send to a tab.
@@ -329,7 +361,8 @@ impl Download {
             [one] => (one.name.clone(), one.size),
             _ => (
                 format!("{} files from {from}.zip", files.len()),
-                archive_of(files.iter().map(|f| (f.name.as_str(), f.size, f.modified))).total_size(),
+                archive_of(files.iter().map(|f| (f.name.as_str(), f.size, f.modified)))
+                    .total_size(),
             ),
         };
         Self {
@@ -339,6 +372,9 @@ impl Download {
             files,
             attempts: 0,
             streaming: None,
+            accepted: false,
+            ready: None,
+            page_has: false,
         }
     }
 
@@ -559,6 +595,15 @@ pub(super) fn send(shared: Arc<Shared>, browser: Fingerprint, jobs: Vec<(u64, Ou
                 fail_all(&shared, &files, || Error::BrowserGone);
                 return;
             };
+            let items = jobs.into_iter().map(|(_, item)| item);
+            let web_files = files
+                .iter()
+                .zip(items)
+                .map(|((id, name, size), item)| WebFile::new(*id, name.clone(), *size, item))
+                .collect();
+            // Fetchable at once: the page may start before its user answers.
+            tab.downloads
+                .push(Download::new(batch, web_files, &shared.device_name));
             tab.push("offer", &event);
             let ids = files.iter().map(|(id, _, _)| *id).collect();
             tab.offers.insert(batch, Offer { event, ids, answer });
@@ -568,55 +613,87 @@ pub(super) fn send(shared: Arc<Shared>, browser: Fingerprint, jobs: Vec<(u64, Ou
             shared.emit(NodeEvent::TransferPending { id: *id });
         }
 
-        let result = tokio::time::timeout(ANSWER_TIMEOUT, answered).await;
+        // However long they take: only Accept, Decline, a cancel or the tab
+        // going away settles it.
+        let result = answered.await;
         let mut state = shared.state();
         let tab = state
             .web
             .as_mut()
             .and_then(|w| w.browsers.get_mut(&browser));
         match (result, tab) {
-            (Ok(Ok(Some(true))), Some(tab)) => {
+            (Ok(Some(true)), Some(tab)) => {
                 for (id, _, _) in &files {
                     shared.emit(NodeEvent::TransferAccepted { id: *id });
                 }
                 tab.accepting.remove(&batch);
-                let items = jobs.into_iter().map(|(_, item)| item);
-                let web_files = files
-                    .iter()
-                    .zip(items)
-                    .map(|((id, name, size), item)| WebFile::new(*id, name.clone(), *size, item))
-                    .collect();
-                let d = Download::new(batch, web_files, &shared.device_name);
-                // The page usually started it already, with the Accept tap.
-                tab.push("download", &d.event());
-                tab.downloads.push(d);
+                let Some(d) = tab.downloads.iter_mut().find(|d| d.id == batch) else {
+                    drop(state);
+                    fail_all(&shared, &files, || Error::BrowserGone);
+                    return;
+                };
+                d.accepted = true;
+                match d.ready {
+                    // Already in the page: it saves it now.
+                    Some(took) if d.page_has => {
+                        let attempt = d.attempts;
+                        drop(state);
+                        settle(&shared, browser, batch, attempt, &files, Ok(took), false);
+                    }
+                    // On its way into the page: settled when it's all there.
+                    _ if d.streaming.is_some() => {}
+                    // The page usually started it already, with the Accept tap.
+                    _ => {
+                        d.ready = None;
+                        let event = d.event();
+                        tab.push("download", &event);
+                    }
+                }
             }
-            (Ok(Ok(Some(false))), _) => {
+            (Ok(Some(false)), tab) => {
+                let stopped = tab.and_then(|tab| take_download(tab, batch));
                 drop(state);
+                stop_quietly(stopped);
                 fail_all(&shared, &files, || Error::Declined);
             }
-            (Ok(Ok(None)), tab) => {
-                if let Some(tab) = tab {
+            (Ok(None), tab) => {
+                let stopped = tab.and_then(|tab| {
                     tab.push("withdrawn", &format!("{{\"batch\":{batch}}}"));
-                }
+                    take_download(tab, batch)
+                });
                 drop(state);
+                stop_quietly(stopped);
                 fail_all(&shared, &files, || Error::Cancelled);
             }
-            (Err(_), tab) => {
-                if let Some(tab) = tab {
-                    tab.offers.remove(&batch);
-                    tab.push("withdrawn", &format!("{{\"batch\":{batch}}}"));
-                }
-                drop(state);
-                fail_all(&shared, &files, || Error::NoAnswer);
-            }
             // Accepted just as the tab went, or the tab went unanswered.
-            (Ok(_), _) => {
+            (_, tab) => {
+                let stopped = tab.and_then(|tab| take_download(tab, batch));
                 drop(state);
+                stop_quietly(stopped);
                 fail_all(&shared, &files, || Error::BrowserGone);
             }
         }
     });
+}
+
+/// Take a send not accepted (any more) off the tab's list; what's still
+/// fetching it, if anything, to stop.
+fn take_download(tab: &mut Browser, batch: u64) -> Option<Cancel> {
+    let at = tab.downloads.iter().position(|d| d.id == batch)?;
+    tab.downloads.remove(at).streaming.map(|s| s.cancel)
+}
+
+/// Stop a page fetching a send early; its files are failed by whoever
+/// called this, not by the request.
+fn stop_quietly(fetching: Option<Cancel>) {
+    if let Some(cancel) = fetching {
+        cancel.cancel(CancelledBy::Here);
+    }
+}
+
+/// The answer to a tab's question, as its event says it.
+fn answer_event(q: u64, word: &str) -> String {
+    format!("{{\"q\":\"{q}\",\"answer\":\"{word}\"}}")
 }
 
 fn fail_all(shared: &Shared, files: &[(u64, String, u64)], error: impl Fn() -> Error) {
@@ -626,12 +703,17 @@ fn fail_all(shared: &Shared, files: &[(u64, String, u64)], error: impl Fn() -> E
 }
 
 /// Fail what removed tabs still had waiting. Unanswered offers fail on
-/// their own when their answer channel drops.
+/// their own when their answer channel drops. A question a tab was asking
+/// closes, and what it sent meanwhile is deleted: nobody is left to tell.
 fn fail_leftovers(shared: &Shared, gone: impl Iterator<Item = Browser>) {
     for tab in gone {
+        if let Some(key) = tab.asking {
+            shared.lapse_question(key);
+        }
         for d in tab.downloads {
-            // A download under way finishes (or fails) by itself.
-            if d.streaming.is_none() {
+            // A download under way finishes (or fails) by itself; one not
+            // accepted fails with its offer.
+            if d.accepted && d.streaming.is_none() {
                 for f in &d.files {
                     shared.finish(f.id, Err(Error::BrowserGone));
                 }
@@ -705,7 +787,8 @@ fn stop_downloads(tab: &mut Browser, send: Option<u64>, by: CancelledBy) -> Stop
     let mut stopped = Stopped::default();
     let mut ids = Vec::new();
     tab.downloads.retain(|d| {
-        let ours = send.is_none_or(|s| d.id == s);
+        // Not accepted yet: it's an offer, and goes as one.
+        let ours = d.accepted && send.is_none_or(|s| d.id == s);
         if ours {
             ids.push(d.id);
             ids.extend(d.files.iter().map(|f| f.id).filter(|id| *id != d.id));
@@ -759,6 +842,7 @@ fn cancel_from_tab(shared: &Shared, session: Fingerprint, what: &str) -> bool {
             (Some(stopped), Vec::new(), None)
         } else {
             tab.allowance = 0;
+            tab.pre_allow = 0;
             let uploads: Vec<u64> = tab.uploads.iter().copied().collect();
             let asking = tab.asking.take();
             let question = asking.and_then(|key| {
@@ -908,7 +992,11 @@ async fn handle(shared: &Arc<Shared>, token: &str, mut tcp: TcpStream) -> std::i
     };
     let mut parts = req.path.trim_matches('/').split('/');
     let authorized = parts.next() == Some("t") && parts.next().is_some_and(|t| same(t, token));
-    let found = if authorized { link(shared, token) } else { None };
+    let found = if authorized {
+        link(shared, token)
+    } else {
+        None
+    };
     let route: Vec<&str> = parts.collect();
     match found {
         None => return respond(&mut tcp, "404 Not Found", "text/plain", b"Not found").await,
@@ -956,8 +1044,12 @@ async fn handle(shared: &Arc<Shared>, token: &str, mut tcp: TcpStream) -> std::i
     }
 }
 
-/// "Can I send you these?" from a tab: the user here accepts or declines. The reply,
-/// `{"answer":"accepted"|"declined"|"none"}`, comes when they do.
+/// "Can I send you these?" from a tab: the user here accepts or declines.
+/// The reply comes at once: `{"answer":"accepted"|"declined"}` when that's
+/// settled already, else `{"answer":"asking","q":"<id>"}`. Then the tab
+/// sends the files straight away (they're held here) and hears the answer
+/// as an `answer` event (`q`, `answer`: `accepted`, `declined`, `cancelled`
+/// or `none`), whenever it's given.
 async fn ask(
     shared: &Arc<Shared>,
     tcp: &mut TcpStream,
@@ -977,6 +1069,7 @@ async fn ask(
     let answer = match shared.start_asking(session, 0, &name, count, size) {
         super::Asking::Now(answer) => answer,
         super::Asking::Wait(key, rx) => {
+            let q = key.1;
             if let Some(tab) = shared
                 .state()
                 .web
@@ -984,17 +1077,38 @@ async fn ask(
                 .and_then(|w| w.browsers.get_mut(&session))
             {
                 tab.asking = Some(key);
+                tab.pre_allow = count;
             }
-            let answer = shared.wait_answer(key, rx).await;
-            if let Some(tab) = shared
-                .state()
-                .web
-                .as_mut()
-                .and_then(|w| w.browsers.get_mut(&session))
-            {
-                tab.asking = None;
-            }
-            answer
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let answer = super::answered(rx).await;
+                let mut state = shared.state();
+                let Some(tab) = state
+                    .web
+                    .as_mut()
+                    .and_then(|w| w.browsers.get_mut(&session))
+                else {
+                    return;
+                };
+                if tab.asking == Some(key) {
+                    tab.asking = None;
+                }
+                // The files it hasn't sent yet may come now.
+                if answer == Verdict::Yes {
+                    tab.allowance = tab.allowance.saturating_add(tab.pre_allow);
+                }
+                tab.pre_allow = 0;
+                let word = answer_word(answer);
+                tab.last_answer = Some((q, word));
+                tab.push("answer", &answer_event(q, word));
+            });
+            return respond(
+                tcp,
+                "200 OK",
+                "application/json",
+                format!("{{\"answer\":\"asking\",\"q\":\"{q}\"}}").as_bytes(),
+            )
+            .await;
         }
     };
     if answer == Verdict::Yes
@@ -1006,19 +1120,22 @@ async fn ask(
     {
         tab.allowance = tab.allowance.saturating_add(count);
     }
-    let word = match answer {
-        Verdict::Yes => "accepted",
-        Verdict::No => "declined",
-        Verdict::Lapsed => "none",
-        Verdict::SenderCancelled | Verdict::ReceiverCancelled => "cancelled",
-    };
     respond(
         tcp,
         "200 OK",
         "application/json",
-        format!("{{\"answer\":\"{word}\"}}").as_bytes(),
+        format!("{{\"answer\":\"{}\"}}", answer_word(answer)).as_bytes(),
     )
     .await
+}
+
+fn answer_word(answer: Verdict) -> &'static str {
+    match answer {
+        Verdict::Yes => "accepted",
+        Verdict::No => "declined",
+        Verdict::Lapsed => "none",
+        Verdict::SenderCancelled | Verdict::ReceiverCancelled => "cancelled",
+    }
 }
 
 /// A stopped share's link: the page still loads (and shows that sharing
@@ -1154,6 +1271,8 @@ fn answer(shared: &Shared, session: Option<Fingerprint>, query: &HashMap<String,
         return false;
     };
     let accept = query.get("accept").is_some_and(|a| a == "1");
+    // The page fetched it (or is fetching it) while its user decided.
+    let has = query.get("have").is_some_and(|h| h == "1");
     let mut state = shared.state();
     let offer = state
         .web
@@ -1163,8 +1282,16 @@ fn answer(shared: &Shared, session: Option<Fingerprint>, query: &HashMap<String,
     let Some(offer) = offer else {
         return false;
     };
-    if accept && let Some(tab) = state.web.as_mut().and_then(|w| w.browsers.get_mut(&session)) {
+    if accept
+        && let Some(tab) = state
+            .web
+            .as_mut()
+            .and_then(|w| w.browsers.get_mut(&session))
+    {
         tab.accepting.insert(batch);
+        if let Some(d) = tab.downloads.iter_mut().find(|d| d.id == batch) {
+            d.page_has = has;
+        }
     }
     offer.answer.send(Some(accept)).is_ok()
 }
@@ -1176,6 +1303,8 @@ const CLAIM_WAIT: Duration = Duration::from_secs(15);
 
 /// A request's hold on a download.
 struct Claim {
+    /// Accepted when the request came; else it's the page fetching ahead.
+    accepted: bool,
     files: Vec<(u64, String, u64, u64, Outgoing)>,
     name: String,
     size: u64,
@@ -1219,6 +1348,10 @@ fn claim(shared: &Shared, session: Fingerprint, id: u64) -> Claimed {
         return Claimed::No;
     };
     d.attempts += 1;
+    // Asked for again before the answer: the page doesn't have it (any more).
+    if !d.accepted {
+        d.ready = None;
+    }
     let cancel = Cancel::new();
     let stop = Arc::new(Notify::new());
     let (done, done_rx) = watch::channel(());
@@ -1229,6 +1362,7 @@ fn claim(shared: &Shared, session: Fingerprint, id: u64) -> Claimed {
         done: done_rx,
     });
     let claim = Claim {
+        accepted: d.accepted,
         files,
         name: d.name.clone(),
         size: d.size,
@@ -1263,6 +1397,7 @@ async fn download(
         }
     };
     let Claim {
+        accepted,
         files,
         name,
         size,
@@ -1292,6 +1427,10 @@ async fn download(
         // A newer request took over; it settles the send.
         () = stop.notified() => return Ok(()),
     };
+    // Fetched before its user answered: the answer settles it, not this.
+    if !accepted && fetched_ahead(shared, session, id, attempt, &about, &streamed, start) {
+        return Ok(());
+    }
     match streamed {
         // Broken off (not cancelled, and still sharing): the browser may ask
         // again. Leave it on the list for a moment before failing it.
@@ -1333,6 +1472,58 @@ async fn download(
         }
     }
     Ok(())
+}
+
+/// A page fetched a send before its user answered, and that fetch is over.
+/// All of it: it's with them, waiting for the answer. Broken off: nothing
+/// is lost, it goes to the browser's downloads after Accept instead.
+/// False if it was accepted meanwhile: then it ends like any download.
+fn fetched_ahead(
+    shared: &Shared,
+    session: Fingerprint,
+    id: u64,
+    attempt: u64,
+    files: &[(u64, String, u64)],
+    streamed: &Result<()>,
+    start: Instant,
+) -> bool {
+    {
+        let mut state = shared.state();
+        let d = state
+            .web
+            .as_mut()
+            .and_then(|w| w.browsers.get_mut(&session))
+            .and_then(|tab| tab.downloads.iter_mut().find(|d| d.id == id));
+        let Some(d) = d else {
+            // Declined or cancelled meanwhile: settled with the offer.
+            return true;
+        };
+        if d.accepted {
+            return false;
+        }
+        if d.streaming.as_ref().is_some_and(|s| s.attempt == attempt) {
+            d.streaming = None;
+            if streamed.is_ok() {
+                d.ready = Some(start.elapsed());
+            }
+        }
+        // The progress loop has nothing more to follow until it's answered.
+        for (file, _, _) in files {
+            state.active.remove(file);
+        }
+    }
+    for (file, _, size) in files {
+        shared.emit(match streamed {
+            Ok(()) => NodeEvent::TransferDelivered { id: *file },
+            Err(_) => NodeEvent::TransferProgress {
+                id: *file,
+                bytes: 0,
+                size: *size,
+                bytes_per_sec: 0.0,
+            },
+        });
+    }
+    true
 }
 
 /// A send's download is over: tell the tab and the app.
@@ -1609,9 +1800,11 @@ async fn upload(
     if !is_browser(shared, &session) {
         return respond(tcp, "404 Not Found", "text/plain", b"Not found").await;
     }
-    // Only what the user here accepted (see `ask`).
-    let allowed = {
+    // Only what the user here accepted, or is being asked about (see `ask`):
+    // that's held until they answer.
+    let permit = {
         let mut state = shared.state();
+        let state = &mut *state;
         match state
             .web
             .as_mut()
@@ -1619,14 +1812,24 @@ async fn upload(
         {
             Some(tab) if tab.allowance > 0 => {
                 tab.allowance -= 1;
-                true
+                Some(None)
             }
-            _ => false,
+            Some(tab) if tab.pre_allow > 0 => {
+                let held = tab.asking.and_then(|key| {
+                    let (answer, _) = state.answers.get(&key)?;
+                    Some((key, answer.clone()))
+                });
+                if held.is_some() {
+                    tab.pre_allow -= 1;
+                }
+                held.map(Some)
+            }
+            _ => None,
         }
     };
-    if !allowed {
+    let Some(held) = permit else {
         return respond(tcp, "403 Forbidden", "text/plain", b"Not accepted").await;
-    }
+    };
     let Some(size) = req.content_length else {
         return respond(tcp, "411 Length Required", "text/plain", b"Length required").await;
     };
@@ -1662,17 +1865,33 @@ async fn upload(
     {
         tab.uploads.insert(id);
     }
+    // Held: under a name of its own (two files of one send may share a
+    // name), nothing shows it until it's kept.
+    let part = match &held {
+        None => with_suffix(&dir.join(&name), UPLOAD_SUFFIX),
+        Some(_) => with_suffix(&dir.join(format!("{name}.{id}")), UPLOAD_SUFFIX),
+    };
     let result = async {
         tokio::fs::create_dir_all(&dir).await?;
-        let part = with_suffix(&dir.join(&name), UPLOAD_SUFFIX);
-        let written = receive_body(tcp, &part, req.body_start, size, &progress).await;
+        let body = receive_body(tcp, &part, req.body_start, size, &progress);
+        let written = match &held {
+            None => body.await,
+            // Declined (or cancelled) while it arrives: stop at once.
+            Some((_, answer)) => tokio::select! {
+                r = body => r,
+                () = super::said_no(answer.clone()) => Err(Error::YouDeclined),
+            },
+        };
         if let Err(e) = written {
             let _ = tokio::fs::remove_file(&part).await;
             return Err(e);
         }
+        if held.is_some() {
+            return Ok(None);
+        }
         let path = unique_path(&dir, &name);
         tokio::fs::rename(&part, &path).await?;
-        Ok(path)
+        Ok(Some(path))
     }
     .await;
 
@@ -1698,26 +1917,49 @@ async fn upload(
         }
     }
     let result = result.map_err(|e| ended_error(shared, token, e));
-    let ok = result.is_ok();
-    shared.finish(
-        id,
-        result.map(|path| {
-            (
-                path,
-                TransferStats {
-                    bytes: size,
-                    resumed_from: 0,
-                    elapsed: start.elapsed(),
-                },
-            )
-        }),
-    );
-    if ok {
-        respond(tcp, "200 OK", "application/json", b"{}").await
-    } else if cancelled.is_some() {
-        respond(tcp, "409 Conflict", "text/plain", b"Cancelled").await
-    } else {
-        respond(tcp, "500 Internal Server Error", "text/plain", b"Not saved").await
+    let stats = TransferStats {
+        bytes: size,
+        resumed_from: 0,
+        elapsed: start.elapsed(),
+    };
+    let declined = matches!(result, Err(Error::YouDeclined));
+    match (result, held) {
+        // All here, waiting for the user here: kept or deleted by the answer.
+        (Ok(None), Some((key, answer))) => {
+            shared.emit(NodeEvent::TransferDelivered { id });
+            let kept = shared.clone();
+            shared.hold(
+                key,
+                &answer,
+                Box::new(move |v| {
+                    let result = if v == Verdict::Yes {
+                        let path = unique_path(&dir, &name);
+                        std::fs::rename(&part, &path)
+                            .map(|()| (path, stats))
+                            .map_err(Error::from)
+                    } else {
+                        let _ = std::fs::remove_file(&part);
+                        Err(v.error_here())
+                    };
+                    kept.finish(id, result);
+                }),
+            );
+            respond(tcp, "200 OK", "application/json", b"{\"held\":true}").await
+        }
+        (Ok(path), _) => {
+            shared.finish(id, Ok((path.unwrap_or_default(), stats)));
+            respond(tcp, "200 OK", "application/json", b"{}").await
+        }
+        (Err(e), _) => {
+            shared.finish(id, Err(e));
+            if declined {
+                respond(tcp, "409 Conflict", "text/plain", b"Declined").await
+            } else if cancelled.is_some() {
+                respond(tcp, "409 Conflict", "text/plain", b"Cancelled").await
+            } else {
+                respond(tcp, "500 Internal Server Error", "text/plain", b"Not saved").await
+            }
+        }
     }
 }
 

@@ -208,16 +208,34 @@ impl Archive {
             put16(&mut b, time);
             put16(&mut b, date);
             put32(&mut b, self.crcs[i]);
-            let small = if big_size { MAX32 as u32 } else { e.size as u32 };
+            let small = if big_size {
+                MAX32 as u32
+            } else {
+                e.size as u32
+            };
             put32(&mut b, small);
             put32(&mut b, small);
             put16(&mut b, e.name.len() as u16);
-            put16(&mut b, if extra.is_empty() { 0 } else { extra.len() as u16 + 4 });
+            put16(
+                &mut b,
+                if extra.is_empty() {
+                    0
+                } else {
+                    extra.len() as u16 + 4
+                },
+            );
             put16(&mut b, 0); // comment
             put16(&mut b, 0); // disk
             put16(&mut b, 0); // internal attributes
             put32(&mut b, 0); // external attributes
-            put32(&mut b, if big_offset { MAX32 as u32 } else { offset as u32 });
+            put32(
+                &mut b,
+                if big_offset {
+                    MAX32 as u32
+                } else {
+                    offset as u32
+                },
+            );
             b.extend_from_slice(e.name.as_bytes());
             if !extra.is_empty() {
                 put16(&mut b, 0x0001);

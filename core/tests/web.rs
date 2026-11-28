@@ -208,7 +208,10 @@ async fn browser_receives_and_sends() {
         assert!(data == expected);
     }
     // The page hears when all of it has gone; the app, for each file.
-    assert_eq!(field(&tab.next("delivered").await, "id"), ids[0].to_string());
+    assert_eq!(
+        field(&tab.next("delivered").await, "id"),
+        ids[0].to_string()
+    );
     for expected_id in &ids {
         wait_for(&mut events, |e| match e {
             NodeEvent::TransferDone { id, .. } if id == expected_id => Some(()),
@@ -238,10 +241,13 @@ async fn browser_receives_and_sends() {
     // The tab sends a file back. Not without asking first.
     let upload = format!("{path}/u?s={session}&name=from%20phone%2F..%2Fx.txt");
     assert_eq!(http(&addr, "POST", &upload, b"hello laptop").await.0, 403);
-    // It asks; the user here is asked; once they accept, it goes.
+    // It asks: the user here is asked, and the tab hears so at once.
     let ask_path = format!("{path}/ask?s={session}&count=1&size=12&name=x.txt");
-    let (ask_addr, ask) = (addr.clone(), ask_path.clone());
-    let asking = tokio::spawn(async move { http(&ask_addr, "POST", &ask, b"").await });
+    let (status, body) = http(&addr, "POST", &ask_path, b"").await;
+    assert_eq!(status, 200);
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert!(body.contains("\"asking\""), "{body}");
+    let q = field(&body, "q");
     let (question, count, size) = wait_for(&mut events, |e| match e {
         NodeEvent::OfferReceived {
             id, count, size, ..
@@ -250,34 +256,58 @@ async fn browser_receives_and_sends() {
     })
     .await;
     assert_eq!((count, size), (1, 12));
-    node.answer_offer(question, true, false).unwrap();
-    let (status, body) = asking.await.unwrap();
+    // The file goes while they decide: here, but held, under no name yet.
+    let (status, body) = http(&addr, "POST", &upload, b"hello laptop").await;
     assert_eq!(status, 200);
-    assert!(String::from_utf8_lossy(&body).contains("accepted"));
-    assert_eq!(http(&addr, "POST", &upload, b"hello laptop").await.0, 200);
+    assert!(String::from_utf8_lossy(&body).contains("held"));
+    wait_for(&mut events, |e| match e {
+        NodeEvent::TransferDelivered { .. } => Some(()),
+        NodeEvent::TransferFailed { error, .. } => panic!("upload failed: {error}"),
+        _ => None,
+    })
+    .await;
+    let downloads = dir.path().join("downloads");
+    assert!(!downloads.join("from phone_.._x.txt").exists());
+    // Accepted: kept, and the tab is told.
+    node.answer_offer(question, true, false).unwrap();
     let saved = wait_for(&mut events, |e| match e {
         NodeEvent::TransferDone { path, .. } => Some(path.clone()),
         NodeEvent::TransferFailed { error, .. } => panic!("upload failed: {error}"),
         _ => None,
     })
     .await;
-    assert_eq!(
-        saved,
-        dir.path().join("downloads").join("from phone_.._x.txt")
-    );
+    assert_eq!(saved, downloads.join("from phone_.._x.txt"));
     assert_eq!(std::fs::read(&saved).unwrap(), b"hello laptop");
+    let told = tab.next("answer").await;
+    assert_eq!(
+        (field(&told, "q"), field(&told, "answer")),
+        (q, "accepted".into())
+    );
     // One accepted file is one upload.
     assert_eq!(http(&addr, "POST", &upload, b"again").await.0, 403);
-    // Declined: nothing may be sent.
-    let (ask_addr, ask) = (addr.clone(), ask_path.clone());
-    let asking = tokio::spawn(async move { http(&ask_addr, "POST", &ask, b"").await });
+    // Declined: what came meanwhile is deleted, and nothing more may come.
+    let (_, body) = http(&addr, "POST", &ask_path, b"").await;
+    assert!(String::from_utf8_lossy(&body).contains("asking"));
     let question = wait_for(&mut events, |e| match e {
         NodeEvent::OfferReceived { id, .. } => Some(*id),
         _ => None,
     })
     .await;
+    assert_eq!(http(&addr, "POST", &upload, b"unwanted").await.0, 200);
     node.answer_offer(question, false, false).unwrap();
-    assert!(String::from_utf8_lossy(&asking.await.unwrap().1).contains("declined"));
+    let error = wait_for(&mut events, |e| match e {
+        NodeEvent::TransferFailed { error, .. } => Some(error.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(error, Error::YouDeclined.to_string());
+    assert_eq!(field(&tab.next("answer").await, "answer"), "declined");
+    let names: Vec<_> = std::fs::read_dir(&downloads)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["from phone_.._x.txt"], "the declined one is gone");
     assert_eq!(http(&addr, "POST", &upload, b"x").await.0, 403);
     // Not without a session.
     let stranger = format!("{path}/u?s={}&name=x.txt", "1".repeat(64));
@@ -331,7 +361,9 @@ async fn a_stopped_link_says_it_stopped() {
     let (new_addr, new_path) = split(&again);
     assert_ne!(new_path, path);
     assert_eq!(
-        http(&new_addr, "GET", &format!("{new_path}/ping"), b"").await.0,
+        http(&new_addr, "GET", &format!("{new_path}/ping"), b"")
+            .await
+            .0,
         200
     );
     if new_addr == addr {
@@ -374,10 +406,19 @@ async fn a_retried_download_takes_over() {
     tab.next("started").await;
 
     // The retry gets the whole file.
-    let (status, body) = http(&addr, "GET", &format!("{path}/f/{}?s={session}", ids[0]), b"").await;
+    let (status, body) = http(
+        &addr,
+        "GET",
+        &format!("{path}/f/{}?s={session}", ids[0]),
+        b"",
+    )
+    .await;
     assert_eq!(status, 200);
     assert!(body == data, "retry got {} bytes", body.len());
-    assert_eq!(field(&tab.next("delivered").await, "id"), ids[0].to_string());
+    assert_eq!(
+        field(&tab.next("delivered").await, "id"),
+        ids[0].to_string()
+    );
     wait_for(&mut events, |e| match e {
         NodeEvent::TransferDone { id, .. } if *id == ids[0] => Some(()),
         NodeEvent::TransferFailed { error, .. } => panic!("send failed: {error}"),
@@ -390,7 +431,14 @@ async fn a_retried_download_takes_over() {
     assert!(read.is_ok(), "first request still open");
     // Settled for good: no third time, and no second result.
     assert_eq!(
-        http(&addr, "GET", &format!("{path}/f/{}?s={session}", ids[0]), b"").await.0,
+        http(
+            &addr,
+            "GET",
+            &format!("{path}/f/{}?s={session}", ids[0]),
+            b""
+        )
+        .await
+        .0,
         404
     );
     let late = tokio::time::timeout(Duration::from_secs(1), async {
@@ -435,7 +483,13 @@ async fn a_reconnecting_tab_is_brought_up_to_date() {
     }
     // The tab drops off; its first file arrives meanwhile.
     drop(tab);
-    let (status, _) = http(&addr, "GET", &format!("{path}/f/{}?s={session}", ids[0]), b"").await;
+    let (status, _) = http(
+        &addr,
+        "GET",
+        &format!("{path}/f/{}?s={session}", ids[0]),
+        b"",
+    )
+    .await;
     assert_eq!(status, 200);
     wait_for(&mut events, |e| match e {
         NodeEvent::TransferDone { id, .. } if *id == ids[0] => Some(()),
@@ -493,15 +547,18 @@ async fn clipboard_goes_both_ways_and_every_send_is_asked() {
     // "Always accept" doesn't stick for a tab: it's temporary.
     let ask_path = format!("{path}/ask?s={session}&count=1&size=1&name=x.txt");
     for round in 0..2 {
-        let (ask_addr, ask) = (addr.clone(), ask_path.clone());
-        let asking = tokio::spawn(async move { http(&ask_addr, "POST", &ask, b"").await });
+        let (_, body) = http(&addr, "POST", &ask_path, b"").await;
+        assert!(
+            String::from_utf8_lossy(&body).contains("asking"),
+            "round {round}"
+        );
         let question = wait_for(&mut events, |e| match e {
             NodeEvent::OfferReceived { id, .. } => Some(*id),
             _ => None,
         })
         .await;
         node.answer_offer(question, true, round == 0).unwrap();
-        assert!(String::from_utf8_lossy(&asking.await.unwrap().1).contains("accepted"));
+        assert_eq!(field(&tab.next("answer").await, "answer"), "accepted");
     }
 }
 
@@ -606,8 +663,7 @@ async fn sends_can_be_cancelled_from_either_end() {
 
     // The page cancels its question before it's answered.
     let ask = format!("{path}/ask?s={session}&count=1&size=5&name=x.txt");
-    let (ask_addr, ask_path) = (addr.clone(), ask.clone());
-    let asking = tokio::spawn(async move { http(&ask_addr, "POST", &ask_path, b"").await });
+    http(&addr, "POST", &ask, b"").await;
     let question = wait_for(&mut events, |e| match e {
         NodeEvent::OfferReceived { id, .. } => Some(*id),
         _ => None,
@@ -620,19 +676,18 @@ async fn sends_can_be_cancelled_from_either_end() {
         _ => None,
     })
     .await;
-    assert!(String::from_utf8_lossy(&asking.await.unwrap().1).contains("cancelled"));
+    assert_eq!(field(&tab.next("answer").await, "answer"), "cancelled");
 
     // Uploads, cancelled from either end.
     for here in [false, true] {
-        let (ask_addr, ask_path) = (addr.clone(), ask.clone());
-        let asking = tokio::spawn(async move { http(&ask_addr, "POST", &ask_path, b"").await });
+        http(&addr, "POST", &ask, b"").await;
         let question = wait_for(&mut events, |e| match e {
             NodeEvent::OfferReceived { id, .. } => Some(*id),
             _ => None,
         })
         .await;
         node.answer_offer(question, true, false).unwrap();
-        asking.await.unwrap();
+        assert_eq!(field(&tab.next("answer").await, "answer"), "accepted");
         let mut up = TcpStream::connect(&addr).await.unwrap();
         let size = 512u64 << 20;
         let head = format!(
@@ -667,10 +722,12 @@ async fn sends_can_be_cancelled_from_either_end() {
     }
 }
 
-/// The page starts the download in the Accept tap (so the browser counts it
-/// as the person's), which can arrive before the answer: it waits for it.
+/// A page fetches a send while its user decides: the app sees it delivered
+/// and waiting, and Accept (with the page saying it has it) settles it at
+/// once. Declining after the fetch fails it; a page that lost its copy
+/// downloads it again after Accept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_download_can_start_before_its_accept_lands() {
+async fn a_page_fetches_a_send_before_answering() {
     let (node, mut events, dir) = start().await;
     let url = node.start_web_share().await.unwrap();
     let (addr, path) = split(&url);
@@ -680,23 +737,64 @@ async fn a_download_can_start_before_its_accept_lands() {
     let a = dir.path().join("a.txt");
     std::fs::write(&a, b"early bird").unwrap();
 
-    let ids = node.send_files(id, vec![a]);
-    let batch = field(&tab.next("offer").await, "batch");
-    let get = format!("{path}/f/{batch}?s={session}");
-    let (get_addr, get_path) = (addr.clone(), get.clone());
-    let fetching = tokio::spawn(async move { http(&get_addr, "GET", &get_path, b"").await });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let answer = format!("{path}/answer?s={session}&batch={batch}&accept=1");
-    assert_eq!(http(&addr, "POST", &answer, b"").await.0, 200);
-    let (status, body) = fetching.await.unwrap();
-    assert_eq!((status, body.as_slice()), (200, &b"early bird"[..]));
-    wait_for(&mut events, |e| match e {
-        NodeEvent::TransferDone { id, .. } if *id == ids[0] => Some(()),
-        _ => None,
-    })
-    .await;
+    for outcome in ["accept", "decline", "lost"] {
+        let ids = node.send_files(id, vec![a.clone()]);
+        let batch = field(&tab.next("offer").await, "batch");
+        let get = format!("{path}/f/{batch}?s={session}");
+        let (status, body) = http(&addr, "GET", &get, b"").await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (200, &b"early bird"[..]),
+            "{outcome}"
+        );
+        wait_for(&mut events, |e| match e {
+            NodeEvent::TransferDelivered { id } if *id == ids[0] => Some(()),
+            NodeEvent::TransferDone { .. } => panic!("done before the answer"),
+            NodeEvent::TransferFailed { error, .. } => panic!("failed: {error}"),
+            _ => None,
+        })
+        .await;
+        let accept = if outcome == "decline" { 0 } else { 1 };
+        let has = if outcome == "accept" { 1 } else { 0 };
+        let answer = format!("{path}/answer?s={session}&batch={batch}&accept={accept}&have={has}");
+        assert_eq!(http(&addr, "POST", &answer, b"").await.0, 200);
+        match outcome {
+            "accept" => {
+                assert_eq!(field(&tab.next("delivered").await, "id"), batch);
+            }
+            "decline" => {
+                let error = wait_for(&mut events, |e| match e {
+                    NodeEvent::TransferFailed { id, error } if *id == ids[0] => Some(error.clone()),
+                    NodeEvent::TransferDone { .. } => panic!("declined, yet done"),
+                    _ => None,
+                })
+                .await;
+                assert_eq!(error, Error::Declined.to_string());
+                // Not fetchable any more.
+                assert_eq!(http(&addr, "GET", &get, b"").await.0, 404);
+                continue;
+            }
+            _ => {
+                // The page doesn't have it: it's told to download it.
+                assert_eq!(field(&tab.next("download").await, "id"), batch);
+                let (status, body) = http(&addr, "GET", &get, b"").await;
+                assert_eq!((status, body.as_slice()), (200, &b"early bird"[..]));
+            }
+        }
+        wait_for(&mut events, |e| match e {
+            NodeEvent::TransferDone { id, .. } if *id == ids[0] => Some(()),
+            NodeEvent::TransferFailed { error, .. } => panic!("failed: {error}"),
+            _ => None,
+        })
+        .await;
+    }
     // Something never offered isn't waited for.
     let started = std::time::Instant::now();
-    assert_eq!(http(&addr, "GET", &format!("{path}/f/12345?s={session}"), b"").await.0, 404);
+    assert_eq!(
+        http(&addr, "GET", &format!("{path}/f/12345?s={session}"), b"")
+            .await
+            .0,
+        404
+    );
     assert!(started.elapsed() < Duration::from_secs(2));
 }

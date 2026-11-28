@@ -180,7 +180,10 @@ pub fn new_digits() -> String {
 /// The six digits in what was typed ("042 917", "042-917"), or `None`.
 pub fn clean_digits(typed: &str) -> Option<String> {
     let typed = typed.trim();
-    if !typed.chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-')) {
+    if !typed
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-'))
+    {
         return None;
     }
     let digits: String = typed.chars().filter(char::is_ascii_digit).collect();
@@ -218,7 +221,12 @@ impl DigitsExchange {
 
 /// Proof of the shared key, from the code's owner (`from_shower`) or the
 /// typer, bound to both devices.
-pub fn digits_confirm(key: &[u8; 32], from_shower: bool, typer: &Fingerprint, shower: &Fingerprint) -> [u8; 32] {
+pub fn digits_confirm(
+    key: &[u8; 32],
+    from_shower: bool,
+    typer: &Fingerprint,
+    shower: &Fingerprint,
+) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_keyed(key);
     hasher.update(if from_shower { b"shower" } else { b"typer!" });
     hasher.update(typer.as_bytes());
@@ -370,15 +378,24 @@ mod tests {
             let (s, s_msg) = DigitsExchange::start(shown, false);
             let (tk, sk) = (t.finish(&s_msg).unwrap(), s.finish(&t_msg).unwrap());
             (
-                same(&digits_confirm(&tk, true, &typer, &shower), &digits_confirm(&sk, true, &typer, &shower)),
-                same(&digits_confirm(&tk, false, &typer, &shower), &digits_confirm(&sk, false, &typer, &shower)),
+                same(
+                    &digits_confirm(&tk, true, &typer, &shower),
+                    &digits_confirm(&sk, true, &typer, &shower),
+                ),
+                same(
+                    &digits_confirm(&tk, false, &typer, &shower),
+                    &digits_confirm(&sk, false, &typer, &shower),
+                ),
             )
         };
         assert_eq!(run("123456", "123456"), (true, true));
         assert_eq!(run("123456", "123457"), (false, false));
         // Each side's proof differs, so one can't be echoed back as the other.
         let key = [7u8; 32];
-        assert!(!same(&digits_confirm(&key, true, &typer, &shower), &digits_confirm(&key, false, &typer, &shower)));
+        assert!(!same(
+            &digits_confirm(&key, true, &typer, &shower),
+            &digits_confirm(&key, false, &typer, &shower)
+        ));
     }
 
     #[test]

@@ -318,11 +318,17 @@ async fn show_pairing_code(node: &Node, events: &mut UnboundedReceiver<NodeEvent
                 return Ok(());
             }
             // Typed in on the other device: ask here.
-            NodeEvent::PairAsked { id, device_name, code, .. } if code.is_empty() => {
+            NodeEvent::PairAsked {
+                id,
+                device_name,
+                code,
+                ..
+            } if code.is_empty() => {
                 println!("{device_name} typed in this code. Pair with {device_name}? [y/N]");
                 let yes = tokio::task::spawn_blocking(|| {
                     let mut line = String::new();
-                    std::io::stdin().read_line(&mut line).is_ok() && line.trim().eq_ignore_ascii_case("y")
+                    std::io::stdin().read_line(&mut line).is_ok()
+                        && line.trim().eq_ignore_ascii_case("y")
                 })
                 .await
                 .unwrap_or(false);

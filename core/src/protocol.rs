@@ -265,7 +265,10 @@ pub enum PairDigitsReply {
     /// Not showing a code (or it's used up).
     NoCode,
     /// This side's SPAKE2 message, and proof of the key it got.
-    Exchange { msg: [u8; SPAKE_MSG_LEN], confirm: [u8; 32] },
+    Exchange {
+        msg: [u8; SPAKE_MSG_LEN],
+        confirm: [u8; 32],
+    },
 }
 
 impl PairDigitsReply {
@@ -882,13 +885,17 @@ mod tests {
             };
             let mut buf = Vec::new();
             status.write_to(&mut buf).await.unwrap();
-            let Request::Status(got) = Request::read_from(&mut buf.as_slice()).await.unwrap() else {
+            let Request::Status(got) = Request::read_from(&mut buf.as_slice()).await.unwrap()
+            else {
                 panic!("not a status");
             };
             assert_eq!(got, status);
             let mut reply = Vec::new();
             status.write_reply(&mut reply).await.unwrap();
-            assert_eq!(Status::read_reply(&mut reply.as_slice()).await.unwrap(), status);
+            assert_eq!(
+                Status::read_reply(&mut reply.as_slice()).await.unwrap(),
+                status
+            );
         }
         // An older build's byte (auto-accept only) still reads the same.
         let old = Status::read_reply(&mut [1u8].as_slice()).await.unwrap();
@@ -990,11 +997,19 @@ mod tests {
         );
         for reply in [
             PairDigitsReply::NoCode,
-            PairDigitsReply::Exchange { msg: [3; SPAKE_MSG_LEN], confirm: [4; 32] },
+            PairDigitsReply::Exchange {
+                msg: [3; SPAKE_MSG_LEN],
+                confirm: [4; 32],
+            },
         ] {
             let mut buf = Vec::new();
             reply.write_to(&mut buf).await.unwrap();
-            assert_eq!(PairDigitsReply::read_from(&mut buf.as_slice()).await.unwrap(), reply);
+            assert_eq!(
+                PairDigitsReply::read_from(&mut buf.as_slice())
+                    .await
+                    .unwrap(),
+                reply
+            );
         }
     }
 

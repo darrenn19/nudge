@@ -52,7 +52,9 @@ pub trait Control: AsyncRead + AsyncWrite + Unpin + Send + 'static {
 
 impl Control for tokio_rustls::client::TlsStream<TcpStream> {
     fn export_keys(&self, out: &mut [u8], label: &[u8], context: &[u8]) -> Result<()> {
-        self.get_ref().1.export_keying_material(out, label, Some(context))?;
+        self.get_ref()
+            .1
+            .export_keying_material(out, label, Some(context))?;
         Ok(())
     }
     fn peer_ip(&self) -> Option<IpAddr> {
@@ -62,7 +64,9 @@ impl Control for tokio_rustls::client::TlsStream<TcpStream> {
 
 impl Control for tokio_rustls::server::TlsStream<TcpStream> {
     fn export_keys(&self, out: &mut [u8], label: &[u8], context: &[u8]) -> Result<()> {
-        self.get_ref().1.export_keying_material(out, label, Some(context))?;
+        self.get_ref()
+            .1
+            .export_keying_material(out, label, Some(context))?;
         Ok(())
     }
     fn peer_ip(&self) -> Option<IpAddr> {
@@ -187,7 +191,10 @@ impl Session {
         // to the TLS session (so to both devices' certificates).
         let mut keys = [0u8; 68];
         control.export_keys(&mut keys, EXPORTER_LABEL, &nonce)?;
-        let (a, b) = (keys[..32].try_into().unwrap(), keys[32..64].try_into().unwrap());
+        let (a, b) = (
+            keys[..32].try_into().unwrap(),
+            keys[32..64].try_into().unwrap(),
+        );
         let tag = u32::from_be_bytes(keys[64..].try_into().unwrap());
         let (send_key, recv_key) = if initiator { (a, b) } else { (b, a) };
 
@@ -227,7 +234,11 @@ impl Session {
             ending: false,
             senders: HashMap::new(),
             receivers: HashMap::new(),
-            ns_per_byte: if config.pace_mbps > 0 { 8_000.0 / config.pace_mbps as f64 } else { 0.0 },
+            ns_per_byte: if config.pace_mbps > 0 {
+                8_000.0 / config.pace_mbps as f64
+            } else {
+                0.0
+            },
             next_send_us: 0,
             clock: Vec::new(),
             events: event_tx,
@@ -396,7 +407,9 @@ async fn watch_nets(mut last: Vec<link::LocalNet>, tx: mpsc::UnboundedSender<Vec
         if tx.is_closed() {
             return;
         }
-        let Ok(nets) = tokio::task::spawn_blocking(link::local_nets).await else { return };
+        let Ok(nets) = tokio::task::spawn_blocking(link::local_nets).await else {
+            return;
+        };
         if key(&nets) != key(&last) {
             last = nets.clone();
             if tx.send(nets).is_err() {
@@ -407,7 +420,11 @@ async fn watch_nets(mut last: Vec<link::LocalNet>, tx: mpsc::UnboundedSender<Vec
 }
 
 fn bind_udp() -> Result<UdpSocket> {
-    let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    let s = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
     // Keyframes arrive as bursts of 100+ packets.
     let _ = s.set_recv_buffer_size(4 << 20);
     let _ = s.set_send_buffer_size(4 << 20);
@@ -597,7 +614,9 @@ impl<C: Control> Driver<C> {
     }
 
     fn receiver(&mut self, stream: u8) -> &mut FrameReceiver {
-        self.receivers.entry(stream).or_insert_with(|| FrameReceiver::new(stream))
+        self.receivers
+            .entry(stream)
+            .or_insert_with(|| FrameReceiver::new(stream))
     }
 
     async fn send_to(&mut self, msg: &[u8], to: SocketAddr) {
@@ -636,7 +655,8 @@ impl<C: Control> Driver<C> {
                 if self.paths.current().is_some_and(|p| p.remote == from) {
                     self.local.rtt_latest_us = Some(rtt);
                 }
-                self.clock.retain(|c| now.saturating_sub(c.at) < CLOCK_WINDOW_US);
+                self.clock
+                    .retain(|c| now.saturating_sub(c.at) < CLOCK_WINDOW_US);
                 self.clock.push(ClockSample {
                     at: now,
                     rtt,
@@ -650,7 +670,11 @@ impl<C: Control> Driver<C> {
                     self.receiver(f.stream).on_fragment(&f, now);
                 }
             }
-            Some(Message::Nack { stream, frame, missing }) => {
+            Some(Message::Nack {
+                stream,
+                frame,
+                missing,
+            }) => {
                 let resends = match self.senders.get_mut(&stream) {
                     Some(s) => s.on_nack(frame, missing.as_deref()),
                     None => Vec::new(),
@@ -672,7 +696,8 @@ impl<C: Control> Driver<C> {
                         self.theirs.push(ip);
                     }
                     if let Some(kind) = link::kind_toward(&self.nets, IpAddr::V4(ip)) {
-                        self.paths.add(SocketAddr::new(IpAddr::V4(ip), self.their_port), kind);
+                        self.paths
+                            .add(SocketAddr::new(IpAddr::V4(ip), self.their_port), kind);
                     }
                 }
             }
@@ -700,7 +725,11 @@ impl<C: Control> Driver<C> {
     }
 
     fn our_addrs(&self) -> Vec<Ipv4Addr> {
-        self.nets.iter().map(|n| n.ip).take(wire::MAX_ADDRS).collect()
+        self.nets
+            .iter()
+            .map(|n| n.ip)
+            .take(wire::MAX_ADDRS)
+            .collect()
     }
 
     /// Pings, path choice, recovery and pacing. Returns when to wake next.
@@ -767,10 +796,12 @@ impl<C: Control> Driver<C> {
                         queued = true;
                         break 'send;
                     }
-                    let Some(msg) = self.senders.get_mut(&stream).and_then(|s| s.pop(now)) else { break };
+                    let Some(msg) = self.senders.get_mut(&stream).and_then(|s| s.pop(now)) else {
+                        break;
+                    };
                     let bytes = (msg.len() + super::crypto::OVERHEAD + 28) as f64;
-                    self.next_send_us =
-                        self.next_send_us.max(now.saturating_sub(catch_up)) + (bytes * self.ns_per_byte / 1000.0) as u64;
+                    self.next_send_us = self.next_send_us.max(now.saturating_sub(catch_up))
+                        + (bytes * self.ns_per_byte / 1000.0) as u64;
                     self.send_to_current(&msg).await;
                 }
             }
@@ -797,7 +828,11 @@ impl<C: Control> Driver<C> {
         }
         if queued {
             // With no path yet, check again shortly; frames age out meanwhile.
-            let at = if self.paths.current().is_some() { self.next_send_us.saturating_sub(PACE_BURST_US) } else { now + POLL_US };
+            let at = if self.paths.current().is_some() {
+                self.next_send_us.saturating_sub(PACE_BURST_US)
+            } else {
+                now + POLL_US
+            };
             wake = wake.min(at.max(now + 100));
         }
         wake.max(now + 100)

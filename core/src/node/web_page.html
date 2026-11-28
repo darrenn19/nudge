@@ -436,13 +436,15 @@ function render() {
   } else if (state.link === "offline") {
     label = "You're offline"; text = "Waiting for Wi-Fi…"; tone = "warn";
     hint = "Connect to the same Wi-Fi as " + from + ". This page reconnects by itself.";
-  } else if (state.asking) {
-    text = "Waiting for them to accept"; tone = "warn";
-    hint = "Sent. " + from + " will accept or decline.";
   } else if (state.uploading) {
     busy = true; dir = "up"; progress = state.upProgress;
     text = state.finishing ? "Finishing…" : "Sending" + (progress != null ? " " + Math.floor(progress * 100) + "%" : "…");
-    hint = "Keep this page open until it's done.";
+    hint = state.asking
+      ? "Sending while " + from + " decides: it's kept if they accept."
+      : "Keep this page open until it's done.";
+  } else if (state.asking) {
+    text = "Waiting for them to accept"; tone = "warn";
+    hint = "Sent. " + from + " will accept or decline.";
   } else if (receiving) {
     busy = true; dir = "down"; progress = recvProgress();
     text = "Receiving" + (progress != null ? " " + Math.floor(progress * 100) + "%" : "…");
@@ -545,8 +547,10 @@ function connect() {
   on("offer", queueOffer);
   on("withdrawn", (d) => {
     state.offers = state.offers.filter((o) => o.batch !== d.batch);
+    dropAhead(d.batch);
     showNextOffer();
   });
+  on("answer", (d) => { if (question && question.q === d.q) answered(d.answer); });
   on("download", download);
   on("started", (d) => { const f = incoming.get(d.id); if (f) { f.started = true; render(); } });
   on("progress", (d) => {
@@ -656,12 +660,14 @@ function end(why) {
   incoming.clear();
   run = { total: 0, done: 0, failed: 0 };
   state.offers = [];
+  for (const batch of Array.from(ahead.keys())) dropAhead(batch);
   closeSheet();
   if (textMode) closeTextSheet();
   if (state.uploading || state.asking) {
     stopped = "ended";
     if (sending) sending.abort();
     if (asking) asking.abort();
+    if (question) answered("none");
   }
   const who = state.from;
   const [title, text] = {
@@ -685,7 +691,71 @@ let shown = null;
 function queueOffer(offer) {
   if (state.offers.some((o) => o.batch === offer.batch)) return;
   state.offers.push(offer);
+  fetchAhead(offer);
   showNextOffer();
+}
+
+/* A send offered here starts coming at once, while the person decides, so
+   Accept saves it straight away; Decline throws it away. Only sends this
+   browser can comfortably hold in memory (it has no other place for them
+   before a download starts): bigger ones download after Accept. */
+const AHEAD_MAX = isPhone ? 300e6 : 1e9;
+const ahead = new Map(); // batch -> { ctl, blob, name, failed, save }
+function fetchAhead(offer) {
+  const total = offer.files.reduce((s, f) => s + f.size, 0);
+  if (ahead.has(offer.batch) || total > AHEAD_MAX || !session || !window.AbortController) return;
+  const p = { ctl: new AbortController(), blob: null, name: offer.files.length === 1 ? offer.files[0].name : "", failed: false, save: false };
+  ahead.set(offer.batch, p);
+  fetch(base + "/f/" + offer.batch + "?s=" + session, { cache: "no-store", signal: p.ctl.signal })
+    .then((res) => {
+      if (!res.ok) throw new Error("not served");
+      const m = /filename\*=UTF-8''([^;]+)/i.exec(res.headers.get("Content-Disposition") || "");
+      if (m) { try { p.name = decodeURIComponent(m[1]); } catch (err) {} }
+      return res.blob();
+    })
+    .then((blob) => {
+      if (ahead.get(offer.batch) !== p) return;
+      p.blob = blob;
+      if (p.save) saveAhead(offer.batch);
+      else if (shown && shown.batch === offer.batch) showReady(offer);
+    })
+    .catch(() => {
+      if (ahead.get(offer.batch) !== p) return;
+      p.failed = true;
+      if (!p.save) return;
+      // Accepted meanwhile: it comes as an ordinary download instead.
+      ahead.delete(offer.batch);
+      const f = incoming.get(offer.batch);
+      if (f) { f.started = false; f.askedAt = Date.now(); }
+      fetchFile(offer.batch);
+      render();
+      setTimeout(render, 4000);
+    });
+}
+/* Into the browser's downloads, from memory. */
+function saveAhead(batch) {
+  const p = ahead.get(batch);
+  if (!p || !p.blob) return;
+  ahead.delete(batch);
+  const url = URL.createObjectURL(p.blob);
+  const a = el("a");
+  a.href = url;
+  a.download = p.name || "download";
+  a.rel = "noopener";
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+function dropAhead(batch) {
+  const p = ahead.get(batch);
+  if (!p) return;
+  ahead.delete(batch);
+  p.ctl.abort();
+}
+function showReady(offer) {
+  const total = offer.files.reduce((s, f) => s + f.size, 0);
+  $("offerTotal").textContent = size(total) + " · already here";
 }
 function showNextOffer() {
   const next = state.offers[0];
@@ -696,6 +766,8 @@ function showNextOffer() {
   const count = next.files.length === 1 ? "a file" : next.files.length + " files";
   $("offerTitle").textContent = state.from + " wants to send you " + count;
   $("offerTotal").textContent = size(total);
+  const p = ahead.get(next.batch);
+  if (p && p.blob) showReady(next);
   const list = $("offerFiles");
   list.textContent = "";
   for (const f of next.files) {
@@ -734,9 +806,9 @@ async function answer(yes) {
   const offer = shown;
   if (!offer) return;
   $("accept").disabled = $("decline").disabled = true;
+  const p = ahead.get(offer.batch);
+  const have = yes && !!p && !p.failed;
   if (yes) {
-    // Start the download in this tap, so the browser counts it as the
-    // person's own. The other device holds it until the answer lands.
     const many = offer.files.length > 1;
     const f = expect({
       id: offer.batch,
@@ -745,12 +817,24 @@ async function answer(yes) {
     });
     f.fetched = true;
     f.askedAt = Date.now();
-    fetchFile(offer.batch);
-    setTimeout(render, 4000);
+    if (have) {
+      // Already here (or nearly): saved from memory the moment it's all in.
+      f.started = true;
+      p.save = true;
+      if (p.blob) saveAhead(offer.batch);
+    } else {
+      // Start the download in this tap, so the browser counts it as the
+      // person's own. The other device holds it until the answer lands.
+      dropAhead(offer.batch);
+      fetchFile(offer.batch);
+      setTimeout(render, 4000);
+    }
+  } else {
+    dropAhead(offer.batch);
   }
   let ok = false;
   try {
-    const res = await fetch(base + "/answer?s=" + session + "&batch=" + offer.batch + "&accept=" + (yes ? 1 : 0), { method: "POST" });
+    const res = await fetch(base + "/answer?s=" + session + "&batch=" + offer.batch + "&accept=" + (yes ? 1 : 0) + "&have=" + (have ? 1 : 0), { method: "POST" });
     ok = res.ok;
   } catch (err) {}
   state.offers = state.offers.filter((o) => o.batch !== offer.batch);
@@ -758,6 +842,7 @@ async function answer(yes) {
   if (yes && !ok) {
     const f = incoming.get(offer.batch);
     if (f) { incoming.delete(offer.batch); run.total -= f.size; }
+    dropAhead(offer.batch);
     toast("That offer has gone");
   }
   render();
@@ -772,6 +857,8 @@ $("decline").onclick = () => answer(false);
    person start it. */
 function download(d) {
   const f = expect(d);
+  // The other device didn't get this page's early fetch: download it.
+  if (ahead.has(d.id)) { dropAhead(d.id); f.fetched = false; }
   if (d.streaming) { f.started = true; render(); return; } // under way already
   if (!f.fetched) {
     f.fetched = true;
@@ -875,9 +962,22 @@ addEventListener("drop", (e) => {
   sendFiles(Array.from(e.dataTransfer.files || []).filter((f) => f.size > 0 || f.type));
 });
 
-let asking = null;    // the open question, so it can be dropped
+let asking = null;    // the request asking, so it can be dropped
+/* Their answer, while they decide: { q, answer, done, wake }. The files go
+   meanwhile; the other device keeps them if they accept, and deletes them
+   if they decline. Not answering isn't an answer: it waits. */
+let question = null;
+function answered(word) {
+  const qn = question;
+  if (!qn || qn.answer) return;
+  qn.answer = word;
+  // Declined: what's on its way stops (the other device deleted it).
+  if (word !== "accepted" && sending) sending.abort();
+  qn.wake();
+  render();
+}
 async function sendFiles(files) {
-  if (!files.length || state.asking) return;
+  if (!files.length || state.asking || state.uploading) return;
   const total = files.reduce((s, f) => s + f.size, 0) || 1;
   // Ask first: the person on the other device accepts or declines.
   state.asking = true;
@@ -886,58 +986,88 @@ async function sendFiles(files) {
   stopped = null;
   replay($("orb"), "pop");
   render();
-  let answer = "none";
+  let answer = "none", q = null;
   asking = new AbortController();
   try {
-    const q = "?s=" + session + "&count=" + files.length + "&size=" + total + "&name=" + encodeURIComponent(files[0].name);
-    const res = await fetch(base + "/ask" + q, { method: "POST", signal: asking.signal });
-    answer = (await res.json()).answer;
+    const query = "?s=" + session + "&count=" + files.length + "&size=" + total + "&name=" + encodeURIComponent(files[0].name);
+    const res = await fetch(base + "/ask" + query, { method: "POST", signal: asking.signal });
+    const reply = await res.json();
+    answer = reply.answer;
+    q = reply.q || null;
   } catch (err) {}
   asking = null;
-  state.asking = false;
-  if (stopped === "ended") {
-    for (const f of files) addItem(f.name, "Not sent", false);
-    stopped = null;
-    render();
-    return;
+  if (answer === "asking" && !stopped) {
+    question = { q, answer: null };
+    question.done = new Promise((resolve) => { question.wake = resolve; });
+  } else {
+    state.asking = false;
+    if (stopped === "ended") {
+      for (const f of files) addItem(f.name, "Not sent", false);
+      stopped = null;
+      render();
+      return;
+    }
+    if (answer === "cancelled" || stopped === "you") {
+      stopped = null;
+      flash("Cancelled", "");
+      return;
+    }
+    if (answer !== "accepted") {
+      for (const f of files) addItem(f.name, answer === "declined" ? "Declined" : "No answer", false);
+      flash(answer === "declined" ? "Declined" : "No answer", "bad");
+      return;
+    }
   }
-  if (answer === "cancelled") {
-    stopped = null;
-    flash("Cancelled", "");
-    return;
-  }
-  if (answer !== "accepted") {
-    for (const f of files) addItem(f.name, answer === "declined" ? "Declined" : "No answer", false);
-    flash(answer === "declined" ? "Declined" : "No answer", "bad");
-    return;
-  }
-  let done = 0, failed = 0;
-  stopped = null;
+  const refused = () => question && question.answer && question.answer !== "accepted";
+  const results = [];
   state.uploading = true;
   state.upProgress = 0;
   render();
-  let index = 0;
+  let done = 0, index = 0;
   for (const f of files) {
     state.upName = f.name;
     state.upIndex = ++index;
-    if (stopped) { addItem(f.name, stopped === "ended" ? "Not sent" : "Cancelled", false); continue; }
+    if (stopped || refused()) { results.push([f, false]); continue; }
     state.finishing = false;
     const ok = await upload(f, (loaded) => { state.upProgress = (done + loaded) / total; render(); });
     done += f.size;
-    if (ok) addItem(f.name, "Sent", true);
-    else if (stopped === "ended") addItem(f.name, "Not sent", false);
-    else if (stopped) addItem(f.name, "Cancelled", false);
-    else { failed++; addItem(f.name, "Didn't send", false); }
+    results.push([f, ok]);
   }
   state.uploading = false;
   state.finishing = false;
   state.upProgress = null;
-  if (stopped === "ended") render();
-  else if (stopped === "you") flash("Cancelled", "");
-  else if (stopped) flash(state.from + " cancelled", "bad");
-  else if (failed) flash(failed === files.length ? "Failed" : failed + " didn't send", "bad");
-  else flash("Sent", "good");
+  // All there: now it's up to them.
+  if (question && !question.answer && !stopped) {
+    render();
+    await question.done;
+  }
+  const word = question ? question.answer : "accepted";
+  question = null;
+  state.asking = false;
+  const say = (what) => { for (const [f] of results) addItem(f.name, what, false); };
+  if (stopped === "ended") say("Not sent");
+  else if (stopped === "you" || word === "cancelled") { say("Cancelled"); flash("Cancelled", ""); }
+  else if (stopped === "them" && word !== "accepted") {
+    // They stopped it before deciding: let go of the rest too.
+    if (!word) tellCancel("up");
+    say("Cancelled by " + state.from);
+    flash(state.from + " cancelled", "bad");
+  }
+  else if (word === "declined") { say("Declined"); flash("Declined", "bad"); }
+  else if (word !== "accepted") { say("No answer"); flash("No answer", "bad"); }
+  else {
+    let failed = 0;
+    for (const [f, ok] of results) {
+      if (ok) addItem(f.name, "Sent", true);
+      else if (stopped) addItem(f.name, "Cancelled", false);
+      else { failed++; addItem(f.name, "Didn't send", false); }
+    }
+    if (stopped) flash(state.from + " cancelled", "bad");
+    else if (failed) flash(failed === files.length ? "Failed" : failed + " didn't send", "bad");
+    else flash("Sent", "good");
+  }
   stopped = null;
+  render();
 }
 
 /* Each upload has a key; the other device also says over the event stream
@@ -992,8 +1122,10 @@ async function tellCancel(what) {
 function cancelUp() {
   stopped = "you";
   if (sending) sending.abort();
-  render();
+  if (asking) asking.abort();
   tellCancel("up");
+  if (question) answered("cancelled");
+  render();
 }
 $("cancelAsk").onclick = cancelUp;
 $("cancelUp").onclick = cancelUp;
@@ -1009,7 +1141,7 @@ $("cancelDown").onclick = () => {
 /* A card for each thing under way, saying what it is and how far along. */
 function renderTasks(receiving) {
   const live = state.connected;
-  $("taskAsk").hidden = !(live && state.asking);
+  $("taskAsk").hidden = !(live && state.asking && !state.uploading);
   if (state.asking) {
     $("askTitle").textContent = "Asking to send " + (state.upCount === 1 ? state.upName : state.upCount + " files");
     $("askDetail").textContent = "Waiting for " + state.from + " to accept";
@@ -1019,7 +1151,8 @@ function renderTasks(receiving) {
     $("upTitle").textContent = "Sending " + state.upName;
     const pct = state.upProgress != null ? Math.floor(state.upProgress * 100) + "%" : "";
     const of = state.upCount > 1 ? "File " + state.upIndex + " of " + state.upCount : "";
-    $("upDetail").textContent = state.finishing ? "Finishing…" : [pct, of].filter(Boolean).join(" · ");
+    const deciding = state.asking ? "Not accepted yet" : "";
+    $("upDetail").textContent = state.finishing ? "Finishing…" : [pct, of, deciding].filter(Boolean).join(" · ");
     $("upMeter").style.width = (state.upProgress || 0) * 100 + "%";
   }
   $("taskDown").hidden = !(live && receiving);

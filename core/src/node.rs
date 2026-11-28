@@ -64,9 +64,13 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// than the other side's `IDLE_TIMEOUT`, so it's still open when used.
 const WARM_LIFETIME: Duration = Duration::from_secs(45);
 
-/// How long a "do you want these files?" question waits for an answer.
-/// The sender shows "pending" meanwhile, so this can be generous.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// A "do you want these files?" question waits for as long as it takes:
+/// only accepting or declining (or the sender cancelling) settles it. The
+/// sender hears the answer on a connection of its own (`AwaitAnswer`),
+/// which the receiver closes unanswered after this long; the sender then
+/// asks again, so a connection that died quietly (a phone asleep) is
+/// noticed.
+const ANSWER_POLL: Duration = Duration::from_secs(4 * 60);
 
 /// How long a "can we pair?" question waits.
 const PAIR_ASK_TIMEOUT: Duration = Duration::from_secs(90);
@@ -700,7 +704,20 @@ struct State {
     /// their own (batch 0) go by file.
     cancelled_batches: HashMap<BatchKey, (Instant, CancelledBy)>,
     cancelled_files: HashMap<InKey, (Instant, CancelledBy)>,
+    /// Files received lately, and what their sender was told (`Done` or
+    /// `Held`): a sender that never heard it (the connection died after
+    /// the last byte) offers the file again, and is told again rather
+    /// than sending a second copy.
+    finished: HashMap<FinishedKey, (Instant, Response)>,
 }
+
+/// A received file: its sender, name, size, modification time and the send
+/// (batch) it came in. The batch tells a retry from the same file sent
+/// again on purpose, which arrives as a second copy.
+type FinishedKey = (Fingerprint, String, u64, u64, u64);
+
+/// How long a received file is recognised if its sender offers it again.
+const FINISHED_MEMORY: Duration = Duration::from_secs(10 * 60);
 
 /// The pairing code this device shows: a QR code and six digits to type.
 struct Showing {
@@ -894,6 +911,17 @@ impl OutBatch {
             Some(v) => v,
             None => std::future::pending().await,
         }
+    }
+
+    /// Finishes once there's an answer (or the send was cancelled).
+    async fn until_settled(&self) {
+        let mut rx = self.verdict.subscribe();
+        let _ = rx.wait_for(Option::is_some).await;
+    }
+
+    /// Files delivered and waiting for the answer.
+    fn has_held(&self) -> bool {
+        !self.lock().held.is_empty()
     }
 
     fn set_current(&self, progress: Option<Progress>) {
@@ -1231,7 +1259,11 @@ impl Node {
         tokio::spawn(async move {
             tokio::time::sleep_until(deadline.into()).await;
             let mut state = shared.state();
-            if state.pairing.as_ref().is_some_and(|s| s.deadline == deadline) {
+            if state
+                .pairing
+                .as_ref()
+                .is_some_and(|s| s.deadline == deadline)
+            {
                 state.pairing = None;
                 drop(state);
                 shared.close_pairing();
@@ -1297,7 +1329,9 @@ impl Node {
     /// more), and the one showing them asks its user. Waits for the answer.
     pub async fn pair_digits(&self, digits: &str) -> Result<Peer> {
         let digits: Arc<str> = pairing::clean_digits(digits)
-            .ok_or_else(|| Error::BadPairingCode("type the 6 digits shown on the other device".into()))?
+            .ok_or_else(|| {
+                Error::BadPairingCode("type the 6 digits shown on the other device".into())
+            })?
             .into();
         self.refresh();
         let give_up = Instant::now() + DIGITS_LOOK_FOR;
@@ -1328,7 +1362,11 @@ impl Node {
                 },
             }
         }
-        Err(if wrong { Error::WrongPairingCode } else { Error::NoDeviceWithCode })
+        Err(if wrong {
+            Error::WrongPairingCode
+        } else {
+            Error::NoDeviceWithCode
+        })
     }
 
     /// Forget a paired device. It will need a new QR pairing to send again.
@@ -1417,9 +1455,19 @@ impl Node {
     /// device are accepted without asking from now on. Not for browser
     /// tabs: they're temporary, so each send is asked about.
     pub fn answer_offer(&self, id: u64, accept: bool, always: bool) -> Result<()> {
-        let question = self.shared.state().questions.remove(&id);
+        let question = {
+            let mut state = self.shared.state();
+            let question = state.questions.remove(&id);
+            // The rest of the batch follows this answer from now on.
+            if let Some((key, _)) = &question
+                && let Some((_, at)) = state.answers.get_mut(key)
+            {
+                *at = Instant::now();
+            }
+            question
+        };
         let Some(((peer, _), answer)) = question else {
-            return Ok(()); // already answered, or timed out
+            return Ok(()); // already answered, or closed
         };
         let _ = answer.send(Some(if accept { Verdict::Yes } else { Verdict::No }));
         self.shared.emit(NodeEvent::OfferClosed { id });
@@ -1659,20 +1707,28 @@ impl Node {
             // answer arrives on its own connection (`await_answer`).
             let out = Arc::new(OutBatch::new());
             let sizes: Vec<u64> = jobs.iter().map(|(_, item)| item.size()).collect();
-            // Once they decline (or don't answer), the rest isn't sent.
+            // Once they decline, the rest isn't sent.
             let mut refused: Option<fn() -> Error> = None;
+            // Every file of the send is on the list from the start, so the
+            // app shows one send with steady progress, not one file at a
+            // time with the total jumping as each starts.
+            for (id, item) in &jobs {
+                shared.emit(NodeEvent::TransferStarted {
+                    id: *id,
+                    peer,
+                    direction: Direction::Outgoing,
+                    file_name: item.name(),
+                    size: item.size(),
+                });
+            }
+            // The last file offered, for telling them about a cancel.
+            let mut last = (String::new(), 0);
             for (index, (id, item)) in jobs.into_iter().enumerate() {
                 let more = index + 1 < count;
                 let after: u64 = sizes[index + 1..].iter().sum();
                 let name = item.name();
                 let size = item.size();
-                shared.emit(NodeEvent::TransferStarted {
-                    id,
-                    peer,
-                    direction: Direction::Outgoing,
-                    file_name: name.clone(),
-                    size,
-                });
+                last = (name.clone(), size);
                 let progress = shared.track(id, peer, size);
                 let source = match &item {
                     Outgoing::Path(path) | Outgoing::InFolder { path, .. } => path.clone(),
@@ -1769,6 +1825,23 @@ impl Node {
                         shared.finish(id, Ok((source, stats)));
                     }
                     Err(e) => shared.finish(id, Err(e)),
+                }
+            }
+            // Delivered and waiting for their answer, however long that
+            // takes: cancelling still takes the files back meanwhile.
+            if out.has_held() && out.verdict().is_none() {
+                tokio::select! {
+                    () = out.until_settled() => {}
+                    by = cancel.until() => {
+                        if by == CancelledBy::Here && !told {
+                            info!("send: cancelled while waiting for their answer");
+                            shared.tell_cancelled(peer, batch.id, last.0, last.1);
+                        }
+                        out.settle(&shared, match by {
+                            CancelledBy::Here => Verdict::SenderCancelled,
+                            CancelledBy::There => Verdict::ReceiverCancelled,
+                        });
+                    }
                 }
             }
             let mut state = shared.state();
@@ -1873,7 +1946,11 @@ impl Shared {
     fn set_disconnected(&self, peer: &Fingerprint, on: bool) -> Result<bool> {
         let list = {
             let mut set = self.disconnected.lock().unwrap_or_else(|e| e.into_inner());
-            let changed = if on { set.insert(*peer) } else { set.remove(peer) };
+            let changed = if on {
+                set.insert(*peer)
+            } else {
+                set.remove(peer)
+            };
             if !changed {
                 return Ok(false);
             }
@@ -1890,9 +1967,7 @@ impl Shared {
 
     /// Ends screen mirroring with `peer` (it was unpaired or disconnected).
     fn end_mirrors_with(&self, peer: &Fingerprint) {
-        let ids: Vec<u64> = self
-            .mirrors()
-            .running_with(peer);
+        let ids: Vec<u64> = self.mirrors().running_with(peer);
         for id in ids {
             self.mirrors().close(id);
         }
@@ -1924,9 +1999,11 @@ impl Shared {
         };
         let answer = {
             let mut state = self.state();
-            state
-                .answers
-                .retain(|_, (_, at)| at.elapsed() < ANSWER_LIFETIME);
+            // Answered ones are forgotten after a while; open questions
+            // stay as long as they're open.
+            state.answers.retain(|_, (answer, at)| {
+                answer.borrow().is_none() || at.elapsed() < ANSWER_LIFETIME
+            });
             match state.answers.get(&key) {
                 Some((answer, _)) => answer.clone(),
                 None => {
@@ -1960,14 +2037,16 @@ impl Shared {
         }
     }
 
-    /// Wait for the user's answer. If nobody answers in time, the question
-    /// closes and lapses.
-    async fn wait_answer(&self, key: BatchKey, answer: AnswerRx) -> Verdict {
-        if let Ok(v) = tokio::time::timeout(ANSWER_TIMEOUT, answered(answer)).await {
-            return v;
-        }
-        // Nobody answered: close the question and forget the batch, so a
-        // later send asks again.
+    /// Wait for the user's answer. Not answering isn't an answer: the
+    /// question stays open (and what arrived stays held) until they accept
+    /// or decline, or the sender cancels.
+    async fn wait_answer(&self, _key: BatchKey, answer: AnswerRx) -> Verdict {
+        answered(answer).await
+    }
+
+    /// Close the question about `key` without an answer (its sender went
+    /// away for good: a browser tab that closed). What it held is deleted.
+    fn lapse_question(&self, key: BatchKey) {
         let mut state = self.state();
         state.answers.remove(&key);
         let id = state
@@ -1982,7 +2061,6 @@ impl Shared {
             let _ = tx.send(Some(Verdict::Lapsed));
             self.emit(NodeEvent::OfferClosed { id });
         }
-        Verdict::Lapsed
     }
 
     /// Keep a file that arrived before its batch was answered; settle it
@@ -2024,24 +2102,41 @@ impl Shared {
 
     /// Listen for the answer to a batch the receiver is asking about, on a
     /// connection of its own, and settle the batch with it. Once per batch.
+    /// It waits for as long as the receiver's user takes: no answer isn't
+    /// an answer. Only the receiver forgetting the question (it restarted)
+    /// ends it without one.
     fn await_answer(self: &Arc<Self>, peer: Fingerprint, batch: u64, out: Arc<OutBatch>) {
         if !out.start_awaiting() {
             return;
         }
         let shared = self.clone();
         tokio::spawn(async move {
-            let give_up = Instant::now() + ANSWER_TIMEOUT + Duration::from_secs(60);
+            let mut pause = Duration::from_secs(2);
             loop {
                 if out.verdict().is_some() {
                     return;
                 }
-                match shared.ask_answer(peer, batch).await {
+                let asked = Instant::now();
+                let result = tokio::select! {
+                    r = shared.ask_answer(peer, batch) => r,
+                    // Settled some other way (cancelled here).
+                    _ = out.until_settled() => return,
+                };
+                match result {
                     Ok(v) => return out.settle(&shared, v),
-                    // A dropped connection (a phone locking): ask again.
-                    Err(_) if Instant::now() < give_up => {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    // A dropped connection (a phone locking or asleep), or
+                    // the receiver's periodic close: ask again, backing off
+                    // while it can't be reached at all.
+                    Err(_) => {
+                        if asked.elapsed() > Duration::from_secs(30) {
+                            pause = Duration::from_secs(2);
+                        }
+                        tokio::select! {
+                            () = tokio::time::sleep(pause) => {}
+                            _ = out.until_settled() => return,
+                        }
+                        pause = (pause * 2).min(Duration::from_secs(30));
                     }
-                    Err(_) => return out.settle(&shared, Verdict::Lapsed),
                 }
             }
         });
@@ -2050,12 +2145,14 @@ impl Shared {
     async fn ask_answer(&self, peer: Fingerprint, batch: u64) -> Result<Verdict> {
         let mut stream = connect_any(&self.tls, &self.addrs_of(&peer), peer).await?;
         AwaitAnswer { batch }.write_to(&mut stream).await?;
+        // The receiver closes after `ANSWER_POLL`; one that went quiet
+        // without closing is given a little longer.
         let reply = tokio::time::timeout(
-            ANSWER_TIMEOUT + Duration::from_secs(30),
+            ANSWER_POLL + Duration::from_secs(30),
             Response::read_from(&mut stream),
         )
         .await
-        .map_err(|_| Error::NoAnswer)??;
+        .map_err(|_| Error::Unreachable)??;
         let _ = stream.shutdown().await;
         match reply {
             Response::Approved => Ok(Verdict::Yes),
@@ -2275,14 +2372,19 @@ impl Shared {
                     .answers
                     .get(&(peer, batch))
                     .map(|(answer, _)| answer.clone());
-                // No question about it (any more): it lapsed.
+                // No question about it (this device restarted since): it
+                // lapsed, and what it held is gone.
                 let v = match answer {
-                    Some(answer) => tokio::time::timeout(
-                        ANSWER_TIMEOUT + Duration::from_secs(10),
-                        answered(answer),
-                    )
-                    .await
-                    .unwrap_or(Verdict::Lapsed),
+                    Some(answer) => {
+                        match tokio::time::timeout(ANSWER_POLL, answered(answer)).await {
+                            Ok(v) => v,
+                            // Still deciding: close; the sender asks again.
+                            Err(_) => {
+                                let _ = stream.shutdown().await;
+                                return Ok(());
+                            }
+                        }
+                    }
                     None => Verdict::Lapsed,
                 };
                 v.reply().write_to(&mut stream).await?;
@@ -2400,24 +2502,39 @@ impl Shared {
         // moved to a faster path, or Wi-Fi blinked) carries on as the same
         // transfer.
         let resumed_key = (peer, offer.name.clone(), offer.size);
+        let finished_key = (
+            peer,
+            offer.name.clone(),
+            offer.size,
+            offer.modified,
+            offer.batch.id,
+        );
         let taken = self.take_over(&resumed_key).await;
+        // All of it arrived already, but the sender never heard so: say it
+        // again (after any connection still finishing it has finished).
+        if let Some(reply) = self.finished_already(&finished_key) {
+            info!(
+                "receive: {} arrived already; telling the sender again",
+                offer.name
+            );
+            let _ = reply.write_to(&mut stream).await;
+            let _ = stream.shutdown().await;
+            return Ok(());
+        }
         let resumed = taken.or_else(|| self.state().interrupted.remove(&resumed_key));
-        let id = match resumed {
-            Some(id) => id,
-            None => {
-                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                self.emit(NodeEvent::TransferStarted {
-                    id,
-                    peer,
-                    direction: Direction::Incoming,
-                    file_name: offer.name.clone(),
-                    size: offer.size,
-                });
-                id
-            }
-        };
+        let id = resumed.unwrap_or_else(|| self.next_id.fetch_add(1, Ordering::Relaxed));
         let claim = self.claim(resumed_key.clone(), id, offer.batch.id);
         let progress = self.track(id, peer, offer.size);
+        // Told only once it's tracked, so it can be cancelled straight away.
+        if resumed.is_none() {
+            self.emit(NodeEvent::TransferStarted {
+                id,
+                peer,
+                direction: Direction::Incoming,
+                file_name: offer.name.clone(),
+                size: offer.size,
+            });
+        }
         let dir = self.download_dir();
         if let Err(e) = std::fs::create_dir_all(&dir) {
             let _ = Response::Reject.write_to(&mut stream).await;
@@ -2449,7 +2566,10 @@ impl Shared {
                 Err(e) => Err(e),
             };
             let result = match result {
-                Ok(done) => Response::Done.write_to(&mut stream).await.map(|()| done),
+                Ok(done) => {
+                    self.remember_finished(&finished_key, Response::Done);
+                    Response::Done.write_to(&mut stream).await.map(|()| done)
+                }
                 Err(e) => Err(e),
             };
             let ok = result.is_ok();
@@ -2499,6 +2619,7 @@ impl Shared {
         let known = *answer.borrow();
         if let Some(v) = known {
             let reply = if v == Verdict::Yes {
+                self.remember_finished(&finished_key, Response::Done);
                 Response::Done
             } else {
                 v.reply()
@@ -2527,6 +2648,7 @@ impl Shared {
                 &answer,
                 Box::new(move |v| shared.settle_landed(id, landed, v)),
             );
+            self.remember_finished(&finished_key, Response::Held);
             let _ = Response::Held.write_to(&mut stream).await;
         }
         let _ = stream.shutdown().await;
@@ -2682,6 +2804,29 @@ impl Shared {
         }
     }
 
+    /// Remember that the file `key` was received and its sender told
+    /// `reply`. Files sent on their own (no batch) aren't: a retry can't be
+    /// told from a second send.
+    fn remember_finished(&self, key: &FinishedKey, reply: Response) {
+        if key.4 == 0 {
+            return;
+        }
+        let mut state = self.state();
+        state
+            .finished
+            .retain(|_, (t, _)| t.elapsed() < FINISHED_MEMORY);
+        state.finished.insert(key.clone(), (Instant::now(), reply));
+    }
+
+    /// What its sender was told, if the file `key` arrived lately.
+    fn finished_already(&self, key: &FinishedKey) -> Option<Response> {
+        self.state()
+            .finished
+            .get(key)
+            .filter(|(t, _)| t.elapsed() < FINISHED_MEMORY)
+            .map(|(_, reply)| *reply)
+    }
+
     /// A send we cancelled, coming back (see [`Shared::stop_incoming`]).
     fn was_cancelled(&self, peer: Fingerprint, offer: &Offer) -> bool {
         let state = self.state();
@@ -2785,9 +2930,10 @@ impl Shared {
             }
             .write_to(&mut stream)
             .await?;
-            let reply = tokio::time::timeout(REQUEST_TIMEOUT, PairDigitsReply::read_from(&mut stream))
-                .await
-                .map_err(|_| Error::Unreachable)??;
+            let reply =
+                tokio::time::timeout(REQUEST_TIMEOUT, PairDigitsReply::read_from(&mut stream))
+                    .await
+                    .map_err(|_| Error::Unreachable)??;
             let PairDigitsReply::Exchange { msg, confirm } = reply else {
                 return Ok(DigitsTry::NoCode);
             };
@@ -2798,7 +2944,9 @@ impl Shared {
             if !pairing::same(&confirm, &pairing::digits_confirm(&key, true, &me, &peer)) {
                 return Ok(DigitsTry::Wrong); // hanging up tells it so
             }
-            stream.write_all(&pairing::digits_confirm(&key, false, &me, &peer)).await?;
+            stream
+                .write_all(&pairing::digits_confirm(&key, false, &me, &peer))
+                .await?;
             stream.flush().await?;
             // Its user is asked now.
             let reply = tokio::time::timeout(
@@ -2821,7 +2969,12 @@ impl Shared {
     /// Someone typed in a code: if it's the one this device shows, ask the
     /// user "Pair with <name>?" (`NodeEvent::PairAsked` with no compare
     /// code).
-    async fn answer_pair_digits<S>(&self, mut stream: S, peer: Fingerprint, ask: PairDigits) -> Result<()>
+    async fn answer_pair_digits<S>(
+        &self,
+        mut stream: S,
+        peer: Fingerprint,
+        ask: PairDigits,
+    ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -2829,7 +2982,11 @@ impl Shared {
         let digits = {
             let mut state = self.state();
             match state.pairing.as_mut() {
-                Some(s) if peer != self.fingerprint && Instant::now() < s.deadline && s.tries < pairing::DIGIT_TRIES => {
+                Some(s)
+                    if peer != self.fingerprint
+                        && Instant::now() < s.deadline
+                        && s.tries < pairing::DIGIT_TRIES =>
+                {
                     s.tries += 1;
                     Some(s.digits.clone())
                 }
@@ -2841,7 +2998,9 @@ impl Shared {
             return Ok(());
         };
         let (exchange, msg) = pairing::DigitsExchange::start(&digits, false);
-        let key = exchange.finish(&ask.msg).ok_or(Error::Protocol("bad key exchange"))?;
+        let key = exchange
+            .finish(&ask.msg)
+            .ok_or(Error::Protocol("bad key exchange"))?;
         let me = self.fingerprint;
         PairDigitsReply::Exchange {
             msg,
@@ -2887,14 +3046,22 @@ impl Shared {
             let _ = PairReply::Reject.write_to(&mut stream).await;
             return Err(Error::PairingRejected);
         }
-        let result = self.ask_to_pair(stream, peer, &ask.device_name, String::new()).await;
+        let result = self
+            .ask_to_pair(stream, peer, &ask.device_name, String::new())
+            .await;
         self.close_pairing();
         result
     }
 
     /// Asks the user whether to pair with `peer` (`code`: what both screens
     /// show, or empty when it typed this device's code), then answers it.
-    async fn ask_to_pair<S>(&self, mut stream: S, peer: Fingerprint, name: &str, code: String) -> Result<()>
+    async fn ask_to_pair<S>(
+        &self,
+        mut stream: S,
+        peer: Fingerprint,
+        name: &str,
+        code: String,
+    ) -> Result<()>
     where
         S: AsyncWrite + Unpin,
     {
@@ -3027,7 +3194,11 @@ impl Shared {
                 DiscoveredPeer {
                     fingerprint: fp,
                     device_name: parts.next().unwrap_or_default().to_owned(),
-                    platform: if platform == "-" { String::new() } else { platform.to_owned() },
+                    platform: if platform == "-" {
+                        String::new()
+                    } else {
+                        platform.to_owned()
+                    },
                     addrs,
                     port,
                 },
@@ -3040,7 +3211,9 @@ impl Shared {
     fn save_last_seen(&self) {
         let text = {
             let state = self.state();
-            let mut text = String::from("# Where paired devices were last seen: fingerprint, port, platform, addresses, name.\n");
+            let mut text = String::from(
+                "# Where paired devices were last seen: fingerprint, port, platform, addresses, name.\n",
+            );
             for (fp, seen) in &state.last_seen {
                 if !self.trusted.contains(fp) {
                     continue;
@@ -3052,7 +3225,11 @@ impl Shared {
                         addrs.insert(0, learned);
                     }
                 }
-                let platform = if seen.platform.is_empty() { "-" } else { &seen.platform };
+                let platform = if seen.platform.is_empty() {
+                    "-"
+                } else {
+                    &seen.platform
+                };
                 text.push_str(&format!(
                     "{fp} {} {platform} {} {}\n",
                     seen.port,
@@ -3234,7 +3411,9 @@ async fn network_loop(shared: Arc<Shared>) {
     let mut tick = tokio::time::interval(NETWORK_CHECK);
     loop {
         tick.tick().await;
-        let now = tokio::task::spawn_blocking(signature).await.unwrap_or_default();
+        let now = tokio::task::spawn_blocking(signature)
+            .await
+            .unwrap_or_default();
         let mut changed = false;
         if now != last {
             last = now;
@@ -3647,7 +3826,11 @@ mod tests {
             paired_pair().await;
         let lfp = laptop.fingerprint();
         phone.set_connected(&lfp, false).unwrap();
-        let seen = phone.peers().into_iter().find(|p| p.fingerprint == lfp).unwrap();
+        let seen = phone
+            .peers()
+            .into_iter()
+            .find(|p| p.fingerprint == lfp)
+            .unwrap();
         assert!(seen.paired && !seen.connected && !seen.clipboard);
 
         let src = laptop_dir.path().join("note.txt");
@@ -3660,7 +3843,12 @@ mod tests {
         .await;
 
         phone.set_connected(&lfp, true).unwrap();
-        assert!(phone.peers().iter().any(|p| p.fingerprint == lfp && p.connected));
+        assert!(
+            phone
+                .peers()
+                .iter()
+                .any(|p| p.fingerprint == lfp && p.connected)
+        );
         let ids = laptop.send_files(phone.fingerprint(), vec![src]);
         next(
             &mut laptop_events,
@@ -3671,7 +3859,12 @@ mod tests {
         // Unpairing a disconnected device forgets that too.
         phone.set_connected(&lfp, false).unwrap();
         phone.unpair(&lfp).unwrap();
-        assert!(!phone.peers().iter().any(|p| p.fingerprint == lfp && p.paired));
+        assert!(
+            !phone
+                .peers()
+                .iter()
+                .any(|p| p.fingerprint == lfp && p.paired)
+        );
         assert!(phone.shared.is_connected(&lfp));
     }
 
@@ -3720,6 +3913,99 @@ mod tests {
             |e| matches!(e, NodeEvent::TransferDone { id, .. } if *id == ids[0]),
         )
         .await;
+    }
+
+    /// A sender that never heard "done" (the connection died after the last
+    /// byte) offers the file again: the receiver says it has it, rather than
+    /// taking a second copy. The same file in a new send is a second copy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_resend_after_a_lost_reply_isnt_a_second_copy() {
+        let ((laptop, _laptop_events, laptop_dir), (phone, _phone_events, phone_dir)) =
+            paired_pair().await;
+        phone.set_auto_accept(&laptop.fingerprint(), true).unwrap();
+        let src = laptop_dir.path().join("photo.jpg");
+        std::fs::write(&src, vec![7u8; 300_000]).unwrap();
+        let shared = laptop.shared.clone();
+        let send = |batch: u64| {
+            let (shared, src) = (shared.clone(), src.clone());
+            let peer = phone.fingerprint();
+            async move {
+                let batch = Batch {
+                    id: batch,
+                    count: 1,
+                    size: 300_000,
+                };
+                let progress = Progress::new();
+                let stats = shared
+                    .send_one(peer, 1, Outgoing::Path(src), batch, &progress, false, 0)
+                    .await
+                    .unwrap();
+                (stats, progress.position(), progress.accepted())
+            }
+        };
+        let (first, _, _) = send(42).await;
+        assert_eq!(first.bytes, 300_000);
+        // The same send again: nothing moves, and it counts as delivered.
+        let (again, position, accepted) = send(42).await;
+        assert_eq!((again.bytes, position, accepted), (0, 300_000, true));
+        let downloads = phone_dir.path().join("downloads");
+        assert_eq!(names_in(&downloads), ["photo.jpg"]);
+        // Sent again on purpose: a second copy.
+        let (other, _, _) = send(43).await;
+        assert_eq!(other.bytes, 300_000);
+        assert_eq!(names_in(&downloads).len(), 2);
+    }
+
+    /// Files delivered and waiting for an answer can still be taken back:
+    /// the receiver's question closes and what it held is deleted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_send_waiting_for_its_answer_can_be_cancelled() {
+        let ((laptop, mut laptop_events, laptop_dir), (phone, mut phone_events, phone_dir)) =
+            paired_pair().await;
+        let src = laptop_dir.path().join("photo.jpg");
+        std::fs::write(&src, vec![7u8; 300_000]).unwrap();
+        let ids = laptop.send_files(phone.fingerprint(), vec![src]);
+        let NodeEvent::OfferReceived { id: question, .. } = next(&mut phone_events, |e| {
+            matches!(e, NodeEvent::OfferReceived { .. })
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        next(
+            &mut laptop_events,
+            |e| matches!(e, NodeEvent::TransferDelivered { id } if *id == ids[0]),
+        )
+        .await;
+        assert!(laptop.cancel(ids[0]), "still cancellable while waiting");
+        let NodeEvent::TransferFailed { error, .. } = next(
+            &mut laptop_events,
+            |e| matches!(e, NodeEvent::TransferFailed { id, .. } if *id == ids[0]),
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(error, "cancelled");
+        next(
+            &mut phone_events,
+            |e| matches!(e, NodeEvent::OfferClosed { id } if *id == question),
+        )
+        .await;
+        let NodeEvent::TransferFailed { error, .. } = next(&mut phone_events, |e| {
+            matches!(e, NodeEvent::TransferFailed { .. })
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(error, "they cancelled");
+        let downloads = phone_dir.path().join("downloads");
+        assert!(
+            names_in(&downloads).is_empty(),
+            "{:?}",
+            names_in(&downloads)
+        );
     }
 
     /// Declining deletes what already arrived, and the sender hears it.
@@ -4512,11 +4798,16 @@ mod tests {
         phone.answer_mirror(id, true);
         let (started, _viewer) = asking.await.unwrap().unwrap();
         laptop.stop_mirror(started);
-        next(&mut phone_events, |e| matches!(e, NodeEvent::MirrorEnded { .. })).await;
+        next(&mut phone_events, |e| {
+            matches!(e, NodeEvent::MirrorEnded { .. })
+        })
+        .await;
         until(|| laptop.mirrors().is_empty() && phone.mirrors().is_empty()).await;
         phone.set_screen_locked(true);
         assert!(matches!(
-            phone.start_mirror(laptop_fp, MirrorRole::Sharing, Config::default()).await,
+            phone
+                .start_mirror(laptop_fp, MirrorRole::Sharing, Config::default())
+                .await,
             Err(Error::ScreenLocked)
         ));
 
@@ -4551,17 +4842,32 @@ mod tests {
         until(|| video(&mut viewer).contains(&1)).await;
 
         phone.set_screen_locked(true);
-        let said = tokio::time::timeout(Duration::from_secs(5), status.recv()).await.unwrap().unwrap();
-        assert_eq!(crate::input::Input::parse(&said.data), Some(crate::input::Input::Locked(true)));
+        let said = tokio::time::timeout(Duration::from_secs(5), status.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::input::Input::parse(&said.data),
+            Some(crate::input::Input::Locked(true))
+        );
         sharer.send(frame(&sharer, 2)).unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(!video(&mut viewer).contains(&2), "nothing is shared while locked");
+        assert!(
+            !video(&mut viewer).contains(&2),
+            "nothing is shared while locked"
+        );
         assert_eq!(phone.mirrors().len(), 1, "paused, not ended");
 
         // Unlocked: told, a fresh keyframe is asked for, and it flows again.
         phone.set_screen_locked(false);
-        let said = tokio::time::timeout(Duration::from_secs(5), status.recv()).await.unwrap().unwrap();
-        assert_eq!(crate::input::Input::parse(&said.data), Some(crate::input::Input::Locked(false)));
+        let said = tokio::time::timeout(Duration::from_secs(5), status.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::input::Input::parse(&said.data),
+            Some(crate::input::Input::Locked(false))
+        );
         let asked = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 match sharer.next_event().await {

@@ -49,7 +49,8 @@ struct Path {
 
 impl Path {
     fn alive(&self, now: u64) -> bool {
-        self.last_pong.is_some_and(|t| now.saturating_sub(t) < DEAD_US)
+        self.last_pong
+            .is_some_and(|t| now.saturating_sub(t) < DEAD_US)
     }
 
     fn info(&self) -> PathInfo {
@@ -95,7 +96,11 @@ impl Paths {
 
     /// The paths that are alive.
     pub(super) fn alive(&self, now: u64) -> Vec<SocketAddr> {
-        self.list.iter().filter(|p| p.alive(now)).map(|p| p.remote).collect()
+        self.list
+            .iter()
+            .filter(|p| p.alive(now))
+            .map(|p| p.remote)
+            .collect()
     }
 
     pub(super) fn knows(&self, remote: SocketAddr) -> bool {
@@ -154,7 +159,9 @@ impl Paths {
             .iter()
             .filter(|p| p.alive(now))
             .min_by_key(|p| (rank(p.kind), p.srtt.unwrap_or(u64::MAX)));
-        let current = self.current.and_then(|c| self.list.iter().find(|p| p.remote == c && p.alive(now)));
+        let current = self
+            .current
+            .and_then(|c| self.list.iter().find(|p| p.remote == c && p.alive(now)));
         let pick = match (current, best) {
             (Some(c), Some(b)) if rank(b.kind) >= rank(c.kind) => c,
             (_, Some(b)) => b,
@@ -236,7 +243,10 @@ mod tests {
         assert_eq!(p.due_pings(PING_STARTING_US), [addr(1)]);
         p.on_pong(addr(1), 1_000, PING_STARTING_US);
         p.choose(PING_STARTING_US);
-        assert!(p.due_pings(PING_STARTING_US + PING_CURRENT_US - 1).is_empty());
+        assert!(
+            p.due_pings(PING_STARTING_US + PING_CURRENT_US - 1)
+                .is_empty()
+        );
         assert_eq!(p.next_ping_at(), Some(PING_STARTING_US + PING_CURRENT_US));
     }
 }

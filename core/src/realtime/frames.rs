@@ -178,7 +178,9 @@ impl FrameSender {
     pub(super) fn push_with(&mut self, f: &OutFrame, extra_flags: u8, now: u64) -> u32 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        let flags = extra_flags | if f.key { F_KEY } else { 0 } | if f.intra_refresh { F_INTRA_REFRESH } else { 0 };
+        let flags = extra_flags
+            | if f.key { F_KEY } else { 0 }
+            | if f.intra_refresh { F_INTRA_REFRESH } else { 0 };
         let chunks: Vec<&[u8]> = if f.data.is_empty() {
             vec![&[]]
         } else {
@@ -224,7 +226,10 @@ impl FrameSender {
             msgs,
         });
         while self.history.len() > HISTORY_FRAMES
-            || self.history.front().is_some_and(|s| now.saturating_sub(s.at) > HISTORY_US)
+            || self
+                .history
+                .front()
+                .is_some_and(|s| now.saturating_sub(s.at) > HISTORY_US)
         {
             self.history.pop_front();
         }
@@ -236,10 +241,16 @@ impl FrameSender {
     /// they're few, and late resends are useless).
     pub(super) fn on_nack(&mut self, frame: u32, missing: Option<&[u16]>) -> Vec<Vec<u8>> {
         self.stats.nacks_received += 1;
-        let Some(sent) = self.history.iter().find(|s| s.frame == frame) else { return Vec::new() };
+        let Some(sent) = self.history.iter().find(|s| s.frame == frame) else {
+            return Vec::new();
+        };
         let wanted: Vec<usize> = match missing {
             None => (0..sent.msgs.len()).collect(),
-            Some(list) => list.iter().map(|&i| i as usize).filter(|&i| i < sent.msgs.len()).collect(),
+            Some(list) => list
+                .iter()
+                .map(|&i| i as usize)
+                .filter(|&i| i < sent.msgs.len())
+                .collect(),
         };
         // Ones still waiting for their first send are on their way already.
         let queued: std::collections::HashSet<usize> = self
@@ -277,7 +288,11 @@ impl FrameSender {
                 if self.last_dropped != Some(q.frame) {
                     self.last_dropped = Some(q.frame);
                     self.stats.dropped_frames += 1;
-                    let healing = self.history.iter().find(|s| s.frame == q.frame).is_some_and(|s| s.intra_refresh);
+                    let healing = self
+                        .history
+                        .iter()
+                        .find(|s| s.frame == q.frame)
+                        .is_some_and(|s| s.intra_refresh);
                     self.history.retain(|s| s.frame != q.frame);
                     if !healing {
                         self.keyframe_needed = true;
@@ -423,7 +438,10 @@ impl FrameReceiver {
 
     /// Link time at `now` (see `LINK_GAP_US`).
     fn link_at(&self, now: u64) -> u64 {
-        self.link + self.last_arrival.map_or(0, |t| now.saturating_sub(t).min(LINK_GAP_US))
+        self.link
+            + self
+                .last_arrival
+                .map_or(0, |t| now.saturating_sub(t).min(LINK_GAP_US))
     }
 
     /// Any packet from the other side arrived (fragments, pings): the link
@@ -465,7 +483,9 @@ impl FrameReceiver {
         let next = *self.next.get_or_insert(id);
         // Frames not heard from at all, between the newest one and this one.
         for gap in self.highest.map_or(next, |h| h + 1)..id {
-            self.partials.entry(gap).or_insert_with(|| Partial::new(now));
+            self.partials
+                .entry(gap)
+                .or_insert_with(|| Partial::new(now));
         }
         if self.highest.is_none_or(|h| id > h) {
             self.highest = Some(id);
@@ -533,8 +553,9 @@ impl FrameReceiver {
     /// as lost: twice the longest recent pause between fragments, plus room
     /// for jitter.
     fn stall_us(&self) -> u64 {
-        self.pause_peak
-            .map_or(STALL_MAX_US, |peak| (peak * 2 + 2_000).clamp(STALL_MIN_US, STALL_MAX_US))
+        self.pause_peak.map_or(STALL_MAX_US, |peak| {
+            (peak * 2 + 2_000).clamp(STALL_MIN_US, STALL_MAX_US)
+        })
     }
 
     /// Asks for what's missing, skips what can't be recovered, and hands out
@@ -550,9 +571,12 @@ impl FrameReceiver {
         for (&id, p) in self.partials.iter_mut() {
             // Missing: a later frame has started, a later fragment of this
             // one has arrived, or nothing more has come for a while.
-            let behind = self.highest.is_some_and(|h| id < h) || wall.saturating_sub(p.last_seen) > stall;
+            let behind =
+                self.highest.is_some_and(|h| id < h) || wall.saturating_sub(p.last_seen) > stall;
             // Ask for a fragment again only after `retry`, at most NACK_TRIES times.
-            let due = |(tries, last): (u32, u64)| tries < NACK_TRIES && (tries == 0 || now.saturating_sub(last) >= retry);
+            let due = |(tries, last): (u32, u64)| {
+                tries < NACK_TRIES && (tries == 0 || now.saturating_sub(last) >= retry)
+            };
             if p.parts.is_empty() {
                 // None of it yet: ask for the whole frame.
                 p.gap_since.get_or_insert(now);
@@ -572,7 +596,11 @@ impl FrameReceiver {
             }
             p.gap_since.get_or_insert(now);
             p.gap_wall.get_or_insert(wall);
-            let ask: Vec<u16> = missing.into_iter().filter(|&i| due(p.asks[i])).map(|i| i as u16).collect();
+            let ask: Vec<u16> = missing
+                .into_iter()
+                .filter(|&i| due(p.asks[i]))
+                .map(|i| i as u16)
+                .collect();
             if !ask.is_empty() {
                 for &i in &ask {
                     let a = &mut p.asks[i as usize];
@@ -608,12 +636,17 @@ impl FrameReceiver {
                 self.next = Some(k);
                 continue;
             }
-            let Some(p) = self.partials.get(&n) else { break };
+            let Some(p) = self.partials.get(&n) else {
+                break;
+            };
             // By link time only: resends may be slow to come (a busy sender,
             // coarse timers, a Wi-Fi pause), and a keyframe costs more than
             // waiting.
-            let hopeless = p.gap_since.is_some_and(|g| now.saturating_sub(g) >= GIVE_UP_US)
-                || p.gap_wall.is_some_and(|g| wall.saturating_sub(g) >= GIVE_UP_WALL_US);
+            let hopeless = p
+                .gap_since
+                .is_some_and(|g| now.saturating_sub(g) >= GIVE_UP_US)
+                || p.gap_wall
+                    .is_some_and(|g| wall.saturating_sub(g) >= GIVE_UP_WALL_US);
             if !hopeless {
                 break;
             }
@@ -632,7 +665,9 @@ impl FrameReceiver {
         if self.need_key
             && !key_coming
             && self.next.is_some()
-            && self.last_key_request.is_none_or(|t| wall.saturating_sub(t) >= KEY_REQUEST_EVERY_US)
+            && self
+                .last_key_request
+                .is_none_or(|t| wall.saturating_sub(t) >= KEY_REQUEST_EVERY_US)
         {
             self.last_key_request = Some(wall);
             self.stats.key_requests += 1;
@@ -650,7 +685,9 @@ mod tests {
     fn frame(len: usize, key: bool, seed: u8) -> OutFrame {
         OutFrame {
             stream: 0,
-            data: (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect(),
+            data: (0..len)
+                .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+                .collect(),
             key,
             intra_refresh: false,
             capture_us: seed as u64,
@@ -701,7 +738,8 @@ mod tests {
                 }
             }
             let now = self.now;
-            let (due, later): (Vec<_>, Vec<_>) = self.forward.drain(..).partition(|(t, _)| *t <= now);
+            let (due, later): (Vec<_>, Vec<_>) =
+                self.forward.drain(..).partition(|(t, _)| *t <= now);
             self.forward = later;
             for (_, m) in due {
                 if let Some(Message::Fragment(f)) = parse(&m) {
@@ -740,7 +778,9 @@ mod tests {
     #[test]
     fn delivers_in_order_without_loss() {
         let mut sim = Sim::new(2_000);
-        let frames: Vec<OutFrame> = (0..20).map(|i| frame(5_000 + i * 100, i == 0, i as u8)).collect();
+        let frames: Vec<OutFrame> = (0..20)
+            .map(|i| frame(5_000 + i * 100, i == 0, i as u8))
+            .collect();
         for f in &frames {
             sim.tx.push(f, sim.now);
             sim.run(16, &mut |_, _| false);
@@ -774,7 +814,10 @@ mod tests {
             sim.run(1, &mut lose);
         }
         sim.run(40, &mut lose);
-        assert_eq!(sim.got.iter().map(|f| f.data[0]).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            sim.got.iter().map(|f| f.data[0]).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4, 5]
+        );
         assert_eq!(sim.key_requests, 0);
         assert_eq!(sim.rx.stats.given_up, 0);
     }
@@ -797,7 +840,10 @@ mod tests {
         }
         assert!(sim.rx.stats.frames_recovered > 30);
         assert_eq!(sim.rx.stats.given_up, 0);
-        assert!(sim.key_requests <= 1, "at most one, before the first keyframe arrived");
+        assert!(
+            sim.key_requests <= 1,
+            "at most one, before the first keyframe arrived"
+        );
     }
 
     #[test]
@@ -928,7 +974,10 @@ mod tests {
             sim.run(16, &mut lose_1);
         }
         sim.run(20, &mut lose_1);
-        assert_eq!(sim.got.iter().map(|f| f.id).collect::<Vec<_>>(), [0, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            sim.got.iter().map(|f| f.id).collect::<Vec<_>>(),
+            [0, 2, 3, 4, 5, 6, 7, 8]
+        );
         assert_eq!(sim.key_requests, requests, "no keyframe asked for");
     }
 
@@ -952,7 +1001,10 @@ mod tests {
             }
         }
         let polled = rx.poll(1_000, 2_000);
-        assert_eq!(polled.frames.iter().map(|f| f.id).collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(
+            polled.frames.iter().map(|f| f.id).collect::<Vec<_>>(),
+            [0, 2]
+        );
         assert_eq!(rx.stats.superseded, 1);
     }
 
@@ -1005,7 +1057,9 @@ mod tests {
         tx.push(&frame(2_000, true, 0), 0);
         while tx.pop(0).is_some() {}
         let resent = tx.on_nack(0, Some(&[1]));
-        let Some(Message::Fragment(f)) = parse(&resent[0]) else { panic!() };
+        let Some(Message::Fragment(f)) = parse(&resent[0]) else {
+            panic!()
+        };
         assert_eq!((f.frame, f.index), (0, 1));
         assert_ne!(f.flags & F_RESENT, 0);
         assert_eq!(tx.stats.resent_packets, 1);

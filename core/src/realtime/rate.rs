@@ -89,7 +89,10 @@ impl RateControl {
         let congested = queuing > CONGESTED_US || nack_rate > NACKS_PER_SEC;
         if congested {
             self.clear_since = None;
-            if self.last_down.is_some_and(|t| now_us.saturating_sub(t) < DOWN_EVERY_US) {
+            if self
+                .last_down
+                .is_some_and(|t| now_us.saturating_sub(t) < DOWN_EVERY_US)
+            {
                 return None;
             }
             let to = ((self.kbps as f64 * DOWN) as u32).max(self.min_kbps);
@@ -102,8 +105,12 @@ impl RateControl {
         }
         let since = *self.clear_since.get_or_insert(now_us);
         let waited = now_us.saturating_sub(since) >= UP_AFTER_US
-            && self.last_up.is_none_or(|t| now_us.saturating_sub(t) >= UP_AFTER_US)
-            && self.last_down.is_none_or(|t| now_us.saturating_sub(t) >= UP_AFTER_US);
+            && self
+                .last_up
+                .is_none_or(|t| now_us.saturating_sub(t) >= UP_AFTER_US)
+            && self
+                .last_down
+                .is_none_or(|t| now_us.saturating_sub(t) >= UP_AFTER_US);
         if !waited || self.kbps >= self.max_kbps {
             return None;
         }
@@ -152,7 +159,10 @@ mod tests {
         assert_eq!(r.kbps(), 4_000);
         // Down to 70% within the first call.
         let mut r = RateControl::new(30_000, 4_000);
-        assert_eq!(r.update(MS, Some(60 * MS), Some(5 * MS), 0).map(|c| c.kbps), Some(21_000));
+        assert_eq!(
+            r.update(MS, Some(60 * MS), Some(5 * MS), 0).map(|c| c.kbps),
+            Some(21_000)
+        );
     }
 
     #[test]

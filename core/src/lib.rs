@@ -24,7 +24,8 @@ pub use error::{Error, Result};
 pub use identity::{Fingerprint, Identity, TrustedPeers};
 pub use link::LinkKind;
 pub use node::{
-    Cable, Direction, HotspotInfo, LinkCheck, Node, NodeConfig, NodeEvent, Outgoing, Peer, Receiving,
+    Cable, Direction, HotspotInfo, LinkCheck, Node, NodeConfig, NodeEvent, Outgoing, Peer,
+    Receiving,
 };
 pub use tls::Tls;
 pub use transfer::{ReceivedFile, TransferStats, receive_file, send_file};

@@ -177,8 +177,10 @@ object Notifications {
                 lockScreen(context, OFFERS, if (mirror) "A device wants to see your screen" else "A device wants to send you files"),
             )
             .setAutoCancel(true)
-            // The question lapses after a minute anyway.
-            .setTimeoutAfter(60_000)
+            // Pairing and screen questions lapse after a minute. A
+            // question about files stays until it's answered: the files
+            // are already here, held, and only Accept or Decline settles them.
+            .apply { if (pairing || mirror) setTimeoutAfter(60_000) }
             .setContentIntent(openApp(context))
             .addAction(0, if (mirror) "Don't allow" else "Decline", answer(false))
             .addAction(0, if (pairing) "Pair" else if (mirror) "Allow" else "Accept", answer(true))

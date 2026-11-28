@@ -5,7 +5,7 @@ import 'dart:ui' show PointerDeviceKind;
 
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/cupertino.dart';
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart' show ValueListenable, setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
@@ -1727,6 +1727,10 @@ class _DevicePageState extends State<_DevicePage> with TickerProviderStateMixin 
   /// The last finished transfer already shown; older results aren't news.
   late int? _seen = _last?.id;
 
+  /// The ring's last value, and the sends it was for (see [build]).
+  double? _progress;
+  Set<int> _progressFor = const {};
+
   /// Sends already shown as delivered-and-pending.
   late final Set<int> _seenPending = {
     for (final t in widget.transfers)
@@ -1776,6 +1780,9 @@ class _DevicePageState extends State<_DevicePage> with TickerProviderStateMixin 
     }
     final last = _last;
     if (last == null || last.id == _seen) return;
+    // Part of a send still going: it's news once all of it is.
+    final rest = widget.transfers.where((t) => t.group == last.group && t.id != last.id);
+    if (rest.any((t) => t.active)) return;
     _seen = last.id;
     if (last.state == TransferState.failed && last.error == 'cancelled') {
       _show('Cancelled', Palette.text);
@@ -1804,9 +1811,29 @@ class _DevicePageState extends State<_DevicePage> with TickerProviderStateMixin 
         if (t.deviceId == d.id && t.active) t,
     ];
     final waiting = widget.transfers.any((t) => t.deviceId == d.id && t.awaitingAnswer);
-    final total = running.fold<int>(0, (s, t) => s + t.size);
-    final done = running.fold<int>(0, (s, t) => s + t.bytes);
-    final progress = running.isEmpty || done == 0 ? null : done / math.max(total, 1);
+    // Progress over whole sends: files already done still count, so the
+    // ring doesn't fall back each time one finishes and the next starts.
+    final byGroup = <int, List<Transfer>>{};
+    for (final t in widget.transfers) {
+      if (t.deviceId == d.id) (byGroup[t.group] ??= []).add(t);
+    }
+    final live = [
+      for (final g in byGroup.values)
+        if (g.any((t) => t.active)) TransferGroup(g),
+    ];
+    final total = live.fold<int>(0, (s, g) => s + g.size);
+    final done = live.fold<int>(0, (s, g) => s + g.bytes);
+    var progress = live.isEmpty || done == 0 ? null : done / math.max(total, 1);
+    // Arriving files are only known as each starts, which adds to the
+    // total: hold the ring still rather than move it back.
+    final groups = {for (final g in live) g.id};
+    final last = _progress;
+    if (progress != null && last != null && progress < last && setEquals(groups, _progressFor)) {
+      progress = last;
+    }
+    _progress = progress;
+    _progressFor = groups;
+    final finishing = live.isNotEmpty && live.every((g) => g.finishing);
     final away = (d.paired || d.isBrowser) && !d.online;
     final flash = running.isEmpty ? _flash : null;
 
@@ -1817,6 +1844,8 @@ class _DevicePageState extends State<_DevicePage> with TickerProviderStateMixin 
         .where((v) => v != 'Wi-Fi')
         .firstOrNull;
     final (String sub, Color? subColor) = switch (()) {
+      // All of it has gone: the other side is checking and saving it.
+      _ when finishing => ('Finishing…', null),
       _ when running.isNotEmpty => (
         '${running.every((t) => t.incoming) ? 'Receiving' : 'Sending'}'
             '${progress == null ? '…' : ' ${(progress * 100).floor()}%'}'
@@ -2467,10 +2496,11 @@ IconData deviceIcon(DeviceInfo d) => switch (d.platform) {
   _ => CupertinoIcons.dot_radiowaves_left_right,
 };
 
-/// The latest transfer, as a small pill. Tap for all of them.
-/// Once nothing is moving (finished, or waiting on someone's answer), the
-/// pill fades away after a few seconds; the transfer stays in the Activity
-/// sheet. A later change (say, accepted) shows it briefly again.
+/// The latest send (or arrival), as a small pill: one line for all of its
+/// files, so a multi-file send doesn't flick from file to file. Tap for
+/// all of them. Once nothing is moving (finished, or waiting on someone's
+/// answer), the pill fades away after a few seconds; the transfers stay in
+/// the Activity sheet. A later change (say, accepted) shows it briefly again.
 class _ActivityPill extends StatefulWidget {
   const _ActivityPill({required this.controller});
 
@@ -2495,10 +2525,20 @@ class _ActivityPillState extends State<_ActivityPill> {
     super.dispose();
   }
 
+  /// What the pill is about, in a word: it slides anew only when this
+  /// changes, and updates in place otherwise.
+  static String _phase(TransferGroup g) => switch (g) {
+    _ when g.awaitingAnswer => 'waiting',
+    _ when g.waitingForYou => 'yours',
+    _ when g.active => 'moving',
+    _ => '${g.state}-${g.outcome}',
+  };
+
   @override
   Widget build(BuildContext context) {
-    var t = controller.transfers.firstOrNull;
-    final key = t == null ? null : '${t.id}-${t.state}-${t.outcome}';
+    final newest = controller.transfers.firstOrNull;
+    TransferGroup? t = newest == null ? null : controller.groupOf(newest);
+    final key = t == null ? null : '${t.id}-${_phase(t)}';
     // Shown while bytes move. Once they stop (done, failed, or waiting for
     // someone to accept), it lingers briefly; the Activity sheet keeps it.
     final settled = t != null && !t.active;
@@ -2541,12 +2581,16 @@ class _ActivityPillState extends State<_ActivityPill> {
                       const SizedBox(width: 10),
                       Flexible(
                         child: Text(
-                          t.fileName,
+                          t.label,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: Fonts.label,
                         ),
                       ),
+                      if (t.finishing) ...[
+                        const SizedBox(width: 8),
+                        Text('Finishing…', style: Fonts.small.copyWith(fontSize: 12)),
+                      ],
                       if (t.cancellable) ...[
                         const SizedBox(width: 4),
                         Tooltip(
@@ -2554,7 +2598,7 @@ class _ActivityPillState extends State<_ActivityPill> {
                           child: CupertinoButton(
                             padding: EdgeInsets.zero,
                             minimumSize: const Size(32, 32),
-                            onPressed: () => controller.cancel(t!),
+                            onPressed: () => controller.cancelGroup(t!),
                             child: const Icon(CupertinoIcons.xmark, size: 15, color: Palette.muted),
                           ),
                         ),
@@ -2571,7 +2615,7 @@ class _ActivityPillState extends State<_ActivityPill> {
 class _TransferIcon extends StatelessWidget {
   const _TransferIcon({required this.transfer, required this.size});
 
-  final Transfer transfer;
+  final TransferView transfer;
   final double size;
 
   @override
@@ -2602,7 +2646,9 @@ class _TransferIcon extends StatelessWidget {
             decoration: BoxDecoration(shape: BoxShape.circle, color: color.withValues(alpha: 0.14)),
             child: Icon(icon, size: size * 0.45, color: color),
           ),
-          if (t.active) ProgressRing(value: t.bytes == 0 ? null : t.fraction, size: size),
+          // A file waiting its turn in a send has no ring yet.
+          if (t.active && !(t is Transfer && t.queued))
+            ProgressRing(value: t.started ? t.fraction : null, size: size),
         ],
       ),
     );
@@ -2688,6 +2734,8 @@ class _TransferRow extends StatelessWidget {
     final detail = switch (t.state) {
       _ when t.awaitingAnswer => 'Sent · waiting for $peer to accept or decline',
       _ when t.waitingForYou => 'Here · accept to keep it',
+      _ when t.queued => 'Waiting to send · to $peer',
+      _ when t.finishing => 'Finishing · ${t.incoming ? 'from' : 'to'} $peer',
       TransferState.running => [
         if (t.accepted && t.pending) 'Accepted',
         '${t.incoming ? 'From' : 'To'} $peer',

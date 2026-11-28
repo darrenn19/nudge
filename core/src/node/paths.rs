@@ -535,7 +535,13 @@ impl Shared {
     /// The PC side: ask the phone to start its hotspot, then join it.
     async fn ask_link(self: &Arc<Self>, peer: Fingerprint, direct_only: bool) -> Result<()> {
         let mut stream = connect_any(&self.tls, &self.addrs_of(&peer), peer).await?;
-        if direct_only { Link::AskDirect } else { Link::Ask }.write_to(&mut stream).await?;
+        if direct_only {
+            Link::AskDirect
+        } else {
+            Link::Ask
+        }
+        .write_to(&mut stream)
+        .await?;
         let reply = tokio::time::timeout(
             HOST_WAIT + Duration::from_secs(10),
             LinkReply::read_from(&mut stream),

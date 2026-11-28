@@ -100,7 +100,10 @@ impl Opener {
             return None;
         }
         let h: [u8; HEADER] = (&*h).try_into().unwrap();
-        let plain = self.key.open_in_place(nonce(seq), Aad::from(h), body).ok()?;
+        let plain = self
+            .key
+            .open_in_place(nonce(seq), Aad::from(h), body)
+            .ok()?;
         // Only now, once it's proven genuine, does it move the window.
         self.mark(seq);
         Some(plain)
@@ -117,7 +120,11 @@ impl Opener {
     fn mark(&mut self, seq: u64) {
         if seq > self.highest {
             let shift = seq - self.highest;
-            self.seen = if shift >= WINDOW { 0 } else { self.seen << shift };
+            self.seen = if shift >= WINDOW {
+                0
+            } else {
+                self.seen << shift
+            };
             self.highest = seq;
         }
         self.seen |= 1 << (self.highest - seq);
