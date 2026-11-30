@@ -229,3 +229,214 @@ PC → phone input messages, send to arrival, both ends on this PC (so the chann
 | 10% | 0.9 / 96 / 157 / 174 | 0.9 / 2.3 / 14 / 16.6 |
 
 Before, a lost message waited for the next one to show the gap (a click's up: until the next click). The ~15 ms maximums are Windows' default timer (the test process has no window, so Windows 11 ignores its 1 ms request; the app's mirror window gets it).
+
+## Mirroring to the display, not to `Present` (phone-shaped window, step 1)
+
+2026-11-28, S24 → this PC (AMD Radeon 860M, 1920×1200 at 60 Hz), the app's own window, game mode on, phone mostly still (~15 fps). Until now "capture to screen" stopped when `Present` returned. The PC now also logs when each frame reached the display (DXGI frame statistics: the refresh it was shown in), as "on screen: present to display, capture to display". Medians of the 10-second reports (p95 in brackets), ms. `NUDGE_MIRROR_TEARING=0` turns tearing off for a run.
+
+| Path, window | Tearing | Capture to `Present` | `Present` to display | Capture to display |
+|---|---|---|---|---|
+| Cable, window | allowed | 18-21 (25-30) | 23-28 (30-34) | 41-49 (48-55) |
+| Cable, window | off | 17-18 (22-30) | 22-28 (28-34) | 40-48 (45-53) |
+| Cable, full screen | allowed | 17-18 (23-29) | 29-34 (36-39) | 47-52 (52-63) |
+| Cable, full screen | off | 16-19 (21-26) | 23-28 (36-42) | 40-48 (52-71) |
+| Wi-Fi (router), window | allowed | 24-28 (35-80) | 23-26 (30-46) | 47-54 (66-97) |
+
+- Windows' compositor adds ~1.5 refreshes (~25 ms at 60 Hz) after `Present`, and that's as big as everything before it (capture, encode, network, decode). Real capture-to-display is ~45 ms on the cable, not ~18.
+- Allowing tearing saves nothing measurable, in a window or full screen: the window is never shown directly (independent flip) and always goes through the compositor. Why not even full screen is open (PresentMon, which needs admin, would show the presentation mode).
+- So a see-through window (composition swap chain, also through the compositor) should cost little against today's. Step 2 measures it.
+
+### See-through window (step 2, same day)
+
+`NUDGE_MIRROR_SEE_THROUGH=1`: composition swap chain with alpha in a DirectComposition visual, window without a surface of its own (`WS_EX_NOREDIRECTIONBITMAP`). Back to back over the cable, phone screen moving (15-93 fps), 10-second reports, ms.
+
+| Window | `Present` to display, median (p95) | Capture to display, median (p95) |
+|---|---|---|
+| Normal (tearing allowed) | 22.0-23.7 (29-32) | 40-44 (54-61) |
+| See-through | 22.8-24.8 (30-33) | 43-45 (49-63) |
+
+No measurable cost: both go through the compositor the same way.
+
+## Mirroring on bad Wi-Fi: simulated networks (2026-11-28, baseline)
+
+A repeatable bad network, so changes to screen sharing are judged by numbers rather than feel. `core/src/realtime/netsim.rs` impairs the datagrams a session receives:
+- loss in bursts (Gilbert-Elliott);
+- a bottleneck queue with a size limit;
+- delay with exponential jitter, keeping packet order;
+- stalls (the link carries nothing for a while, then delivers what queued).
+
+`nudge mirror-bench` applies the same network to both directions. Its sender behaves like the phone: frames sized for the bitrate (±40%), intra-refresh, keyframes only when needed, the bitrate following the network (`RateControl`, as `Core.mirrorRate`).
+
+```
+nudge mirror-bench --net all --seconds 30         # every profile, then this table
+nudge mirror-bench --net poor,loss=5 --seconds 30 # a profile with changes
+```
+
+For a real session: `NUDGE_MIRROR_NETSIM=poor` in the PC app's environment impairs what the PC receives (video, and the phone's answers).
+
+| profile | loss (mean burst) | delay + jitter | bottleneck (queue) | stalls |
+|---|---|---|---|---|
+| good | 0.1% (1) | 2 + 1 ms | none | none |
+| medium | 1% (3) | 3 + 4 ms | 40 Mbit/s (150 ms) | 60 ms every ~5 s |
+| poor | 3% (4) | 5 + 10 ms | 15 Mbit/s (150 ms) | 150 ms every ~3 s |
+| bad | 6% (6) | 8 + 20 ms | 8 Mbit/s (150 ms) | 300 ms every ~2 s |
+
+How to read the results:
+- **Delay** is capture to arrival, before decoding and display.
+- **Freezes** are gaps of more than 100 ms between pictures; **stutters**, more than 50 ms.
+- **Damaged** is the share of pictures shown after a lost frame, until intra-refresh (30 frames) or a keyframe has healed it.
+- **Given up** counts frames lost for good.
+
+Baseline: today's code, up to 30 Mbit/s at 60 fps, 30 s per network. Two runs, on one PC:
+
+| network | delay p50 / p95 / p99 / max (ms) | freezes /min | frozen | longest gap (ms) | stutters /min | damaged | given up | bitrate mean / low (Mbit/s) |
+|---|---|---|---|---|---|---|---|---|
+| good | 8.3 / 13.6 / 18.0 / 32 | 0.0 | 0.0% | 44 | 0.0 | 0.0% | 0 | 19.4 / 16.4 |
+| medium | 18.0 / 37.0 / 60.8 / 132 | 0.0 | 0.0% | 93 | 42.0 | 5.4% | 9 | 7.2 / 3.8 |
+| poor | 35.8 / 81.1 / 138.8 / 195 | 24.0 | 5.3% | 203 | 188.0 | 63.5% | 158 | 4.7 / 3.8 |
+| bad | 75.6 / 173.2 / 209.5 / 232 | 68.0 | 23.4% | 428 | 316.0 | 91.7% | 473 | 4.7 / 3.8 |
+| good (run 2) | 8.8 / 15.2 / 20.3 / 30 | 0.0 | 0.0% | 43 | 0.0 | 0.0% | 0 | 21.6 / 14.7 |
+| medium (run 2) | 19.3 / 40.7 / 72.7 / 137 | 0.0 | 0.0% | 80 | 24.0 | 3.4% | 14 | 8.3 / 3.8 |
+| poor (run 2) | 36.0 / 98.0 / 166.2 / 260 | 22.0 | 6.4% | 240 | 176.0 | 64.9% | 154 | 4.7 / 3.8 |
+| bad (run 2) | 72.0 / 163.9 / 206.2 / 318 | 60.0 | 17.7% | 357 | 342.0 | 92.7% | 391 | 4.7 / 3.8 |
+
+Runs vary by about 10-20%. Compare changes over two runs or more.
+
+What the baseline shows:
+- **Good Wi-Fi throws away a third of the bitrate.** 0.1% random loss alone takes the mean from 30 to ~25 Mbit/s (15 s runs: none 30.0, `loss=0.1` 25.4, `delay=2,jitter=1` 30.0). The controller counts lost-fragment requests over 200 ms windows, so three close together already read as 15/s, "congestion". Random loss isn't congestion: the picture gets blurrier for nothing.
+- **Medium: no freezes, but a stutter every 1-2 s and damaged pictures 3-5% of the time.** The bitrate falls to 7-8 Mbit/s although the link carries 40: the same over-reaction.
+- **Poor and bad are dominated by loss.** Every lost frame is waited for (up to 50 ms of link time), then given up, and the picture stays damaged for 30 frames. That's 64% and 92% of the time, plus a freeze every 2-3 s on poor and about one a second on bad. Repair data sent ahead (forward error correction) targets exactly this.
+- **The bitrate sits at the floor (3.75 Mbit/s) on poor and bad.** On bad that's half of what the link carries. Climbing back is slow (+8% a second).
+
+### Rate controller: loss, stalls and jitter aren't congestion (2026-11-28)
+
+**Reverted (2026-11-28):** not good enough to ship; the code is back to the baseline. Kept here for the numbers.
+
+What changed in `RateControl`:
+- Queuing must last: two readings in a row, about 200 ms apart.
+- It's counted above the network's usual delay (the 30th percentile of the last 10 s, at most 20 ms), not its best moment.
+- Loss counts only when heavy: over 20% of packets resent in a second, measured as a share rather than requests per 200 ms.
+- "Clear" means the queue emptied at least once in the last 600 ms, and less than 5% loss.
+
+Same bench, two runs:
+
+| network | delay p50 / p95 / p99 / max (ms) | freezes /min | frozen | longest gap (ms) | stutters /min | damaged | given up | bitrate mean / low (Mbit/s) |
+|---|---|---|---|---|---|---|---|---|
+| good | 9.4 / 15.8 / 20.1 / 31 | 0.0 | 0.0% | 40 | 0.0 | 0.0% | 0 | 30.0 / 30.0 |
+| medium | 31.3 / 65.3 / 81.9 / 124 | 2.0 | 0.4% | 112 | 110.0 | 12.3% | 24 | 27.1 / 14.7 |
+| poor | 36.8 / 102.6 / 165.0 / 218 | 22.0 | 6.2% | 222 | 204.0 | 73.3% | 175 | 5.8 / 3.8 |
+| bad | 77.1 / 185.7 / 219.7 / 394 | 64.0 | 23.8% | 414 | 342.0 | 94.2% | 494 | 4.8 / 3.8 |
+| good (run 2) | 9.3 / 15.8 / 19.5 / 34 | 0.0 | 0.0% | 38 | 0.0 | 0.0% | 0 | 30.0 / 30.0 |
+| medium (run 2) | 29.5 / 62.1 / 77.1 / 110 | 0.0 | 0.0% | 89 | 104.0 | 24.7% | 41 | 25.2 / 14.7 |
+| poor (run 2) | 41.7 / 105.7 / 166.4 / 228 | 18.0 | 5.1% | 213 | 212.0 | 76.7% | 204 | 6.7 / 3.8 |
+| bad (run 2) | 78.4 / 186.0 / 224.2 / 442 | 72.0 | 25.8% | 368 | 326.0 | 91.1% | 446 | 4.8 / 3.8 |
+
+Results:
+- **Good:** the full 30 Mbit/s (was 19-22), with the same delay and no glitches.
+- **Medium:** 25-27 Mbit/s (was 7-8), but worse to watch:
+  - delay p50 18 → 30 ms;
+  - stutters 24-42 → 104-110 a minute;
+  - damaged pictures 3-5% → 12-25%.
+
+  Bigger frames mean more packets per frame, so more frames are hit by a loss burst and given up (only resends repair loss today), and they take longer through a 40 Mbit/s link. The old over-reaction was hiding the loss problem.
+- **Poor and bad:** no real change; the bitrate climbs and is pushed down again (stalls plus jitter still sometimes read as queuing).
+
+Conclusion: more bitrate only pays once losses are repaired without a round trip, by forward error correction.
+
+### Forward error correction, a cautious start, and waiting for resends (2026-11-28)
+
+**Reverted (2026-11-28):** not good enough to ship; the code is back to the baseline. Kept here for the numbers.
+
+Changes since the rate controller entry above:
+- **FEC:** Reed-Solomon parity after each frame, sized from the receiver's loss reports.
+  - Size: 1 parity fragment while under 0.2% is lost; otherwise the larger of 3% + 2.5 × the loss share, and 1.3 × the typical burst (fragments lost per frame that lost any). At most 60% of the frame's fragments.
+  - Only what parity can't cover is asked for again.
+  - A first version reported parity still on its way as lost. That fed back on itself: 27-36% overhead on good Wi-Fi. Fixed, with a test.
+- **Cautious start over the air:** 10 Mbit/s, then +25% every 0.5 s until the first congestion. Starting at 30 Mbit/s flooded a 15 Mbit/s link: ~7,000 of 8,300 queue drops in 20 s came from the start.
+- **Give-up adapts to the round trip:** 2 round trips, 50-100 ms (was a fixed 50 ms). On poor, 529 resends arrived after their frame had been given up.
+  - Tried 150 ms: bad Wi-Fi then sat frozen 37-41% of the time.
+
+All together, two runs (30 s per network):
+
+| network | delay p50 / p95 / p99 / max (ms) | freezes /min | frozen | longest gap (ms) | stutters /min | damaged | given up | bitrate mean / low (Mbit/s) | FEC |
+|---|---|---|---|---|---|---|---|---|---|
+| good | 8.8 / 12.5 / 14.9 / 20 | 0.0 | 0.0% | 35 | 0.0 | 0.0% | 0 | 28.4 / 10.0 | 3% |
+| medium | 30.3 / 58.5 / 86.4 / 150 | 0.0 | 0.0% | 93 | 58.0 | 1.7% | 1 | 25.3 / 10.0 | 11% |
+| poor | 43.6 / 150.6 / 184.0 / 375 | 30.0 | 8.3% | 287 | 136.0 | 9.5% | 29 | 5.8 / 3.8 | 33% |
+| bad | 88.4 / 209.1 / 245.4 / 482 | 66.0 | 22.4% | 333 | 352.0 | 73.2% | 308 | 4.1 / 3.8 | 34% |
+| good (run 2) | 8.7 / 11.8 / 14.7 / 37 | 0.0 | 0.0% | 86 | 4.0 | 0.0% | 0 | 28.5 / 10.0 | 3% |
+| medium (run 2) | 31.9 / 68.7 / 92.7 / 107 | 0.0 | 0.0% | 91 | 56.0 | 0.0% | 0 | 27.2 / 10.0 | 10% |
+| poor (run 2) | 42.3 / 113.1 / 162.3 / 278 | 24.0 | 5.8% | 250 | 140.0 | 10.5% | 16 | 5.6 / 3.8 | 31% |
+| bad (run 2) | 95.7 / 209.7 / 249.3 / 485 | 82.0 | 27.2% | 351 | 368.0 | 64.9% | 314 | 4.1 / 3.8 | 34% |
+
+The same without FEC (`--no-fec`), one run:
+
+| network | delay p50 / p95 / p99 / max (ms) | freezes /min | frozen | longest gap (ms) | stutters /min | damaged | given up | bitrate mean / low (Mbit/s) | FEC |
+|---|---|---|---|---|---|---|---|---|---|
+| good | 8.8 / 15.1 / 20.4 / 32 | 0.0 | 0.0% | 41 | 0.0 | 0.0% | 0 | 28.4 / 10.0 | off |
+| medium | 31.5 / 66.7 / 87.4 / 169 | 4.0 | 1.0% | 169 | 130.0 | 17.9% | 13 | 25.6 / 10.0 | off |
+| poor | 42.6 / 121.3 / 177.1 / 329 | 42.0 | 11.1% | 306 | 296.0 | 29.5% | 68 | 5.9 / 4.7 | off |
+| bad | 78.3 / 201.1 / 289.8 / 520 | 148.0 | 42.3% | 434 | 416.0 | 70.7% | 273 | 4.0 / 3.8 | off |
+
+Against the baseline (old controller, no FEC):
+
+| network | damaged | freezes /min | stutters /min | bitrate | delay p50 / p95 |
+|---|---|---|---|---|---|
+| good | 0% → 0% | 0 → 0 | 0 → 0-4 | 19-22 → 28.4 Mbit/s | 8-9 / 14-15 → 9 / 12-13 ms |
+| medium | 3-5% → 0-2% | 0 → 0 | 24-42 → 56-58 | 7-8 → 25-27 Mbit/s | 18-19 / 37-41 → 30-32 / 59-69 ms |
+| poor | 64% → 10% | 22-24 → 24-30 | 176-188 → 136-140 | 4.7 → 5.6-5.8 Mbit/s | 36 / 81-98 → 42-44 / 113-151 ms |
+| bad | 92% → 65-73% | 60-68 → 66-82 | 316-342 → 352-368 | 4.7 → 4.1 Mbit/s | 72-76 / 164-173 → 88-96 / 209-210 ms |
+
+Results:
+- **Good:** full sharpness (28 Mbit/s; the mean includes the first ~2.5 s of climbing from 10), slightly lower delay, still no glitches.
+- **Medium:** 3-4 times the bitrate with fewer damaged pictures. But delay is 12 ms higher at p50 (~25 ms at p95) and there are more short stutters: bigger frames take longer through a 40 Mbit/s link, and the controller lets a queue of up to ~45 ms stand. This is the sharpness/latency trade-off: a lower congestion threshold or a bitrate cap would win the latency back at the cost of sharpness.
+- **Poor:** damaged pictures 64% → 10%, the biggest gain; freezes about the same (most are the profile's own 150 ms stalls); higher p95 delay (waiting for resends instead of giving up).
+- **Bad:** still poor. It's stalled ~15% of the time by its definition (300 ms every ~2 s) on an 8 Mbit/s link; only a better link (direct Wi-Fi, a cable) fixes that.
+- **FEC's own share** (same code, `--no-fec`):
+  - medium: damaged 18% → 0-2%, stutters 130 → 56-58 a minute;
+  - poor: damaged 30% → 10%, freezes 42 → 24-30 a minute, stutters 296 → 136-140;
+  - bad: freezes 148 → 66-82 a minute.
+
+  It costs 3% of packets on good Wi-Fi, ~10% on medium and ~33% on poor and bad.
+
+## Wi-Fi video priority (QoS marking), real Wi-Fi (2026-11-29)
+
+The real-time channel marks its packets DSCP 40 (CS5, Wi-Fi's video queue, AC_VI), on by default (`core/src/realtime/qos.rs`; `NUDGE_MIRROR_QOS=0` turns it off).
+- **Android:** `IP_TOS` (read back: 40).
+- **Windows:** qWAVE `QOSAddSocketToFlow`, audio/video, per destination; the system reports DSCP 40, no admin needed. qWAVE refuses the PC's own addresses ("element not found"), so `mirror-bench` on one machine can't show it.
+
+Setup:
+- **Devices:** S24 → this PC over the home Wi-Fi only (`--wifi-only`; the USB cable stays plugged in for adb), through the router.
+- **Tool:** `mirror-bench` built for Android and run from adb (`--listen --reverse` on the phone, so the PC opens the connection past its firewall), 20 s runs, marking on and off alternately.
+- **Load:** meanwhile, a nonstop transfer PC → phone over the same Wi-Fi (`nudge bench --to`, ~20-27 MB/s, i.e. 160-215 Mbit/s).
+
+9 runs each:
+
+| under load | marking on | marking off |
+|---|---|---|
+| delay p50 | ~9.5 ms | ~10 ms |
+| delay p95, median of runs | 16.5 ms | 17.9 ms |
+| delay p99, median of runs | 23.1 ms (19-33) | 29.2 ms (22-40) |
+| worst delay, median of runs | 44.5 ms (28-64) | 63.4 ms (34-92) |
+| phone's mean bitrate (rate controller) | 27.3 Mbit/s | 23.5 Mbit/s (one run 10) |
+| stutters (>50 ms) per run, freezes | 1.3, 0 | 1.7, 1 |
+
+Without load (one run): p50 10.0, p95 15.1, p99 19.7, max 39.5 ms; 30 Mbit/s; no stutters.
+
+Results:
+- **Under load, marking trims the tail:** worst spikes ~20 ms shorter, p99 ~6 ms lower, and fewer rate cuts, so the picture stays sharper.
+- **Typical delay doesn't change.** It's no help on a quiet network.
+- **The gains are modest:** this router and Wi-Fi coped well with the load even unmarked. Busier or older networks should gain more.
+- Runs vary a lot (one unmarked run's bitrate fell to 10 Mbit/s), so judge over many runs.
+
+## Phone-shaped window, finished (step 7)
+
+2026-11-29, S24 → this PC (1920×1200 at 60 Hz, 150%), phone-shaped window fitted to the screen, scripted scrolling in Settings, ~50 s each. Ranges over the full 10 s log windows (cable 5, Wi-Fi 4).
+
+| Path | Capture to `Present`, median / p95 | Capture to display, median / p95 |
+|---|---|---|
+| Cable (USB tethering) | 19-20 / 24-26 ms | 41-43 / 48-52 ms |
+| Wi-Fi (router) | 22-23 / 28-30 ms | 44-46 / 53-55 ms |
+
+- About the same as in step 1 (~45 cable, ~50 Wi-Fi; not the same content).
+- The phone sends up to ~119 frames a second (its screen's 120 Hz) to a 60 Hz display, which shows at most 60. Not looked into yet: on Wi-Fi 240-290 frames per 10 s were skipped.

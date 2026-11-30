@@ -13,7 +13,9 @@ use tokio::time::Instant;
 
 use super::crypto::{Opener, Sealer};
 use super::frames::{Frame, FrameReceiver, FrameSender, OutFrame, ReceiveStats, SendStats};
+use super::netsim::{Impairment, NetSim, NetSimStats};
 use super::paths::{PathInfo, Paths};
+use super::qos;
 use super::wire::{self, Message};
 use crate::link::{self, LinkKind};
 use crate::{Error, Result};
@@ -83,6 +85,16 @@ pub struct Config {
     /// Throw away this share (%) of incoming fragments. For tests.
     #[doc(hidden)]
     pub drop_percent: f64,
+    /// A simulated bad network for what this side receives (benchmarks;
+    /// `NUDGE_MIRROR_NETSIM` in the app). See `netsim`.
+    pub netsim: Option<Impairment>,
+    /// Mark packets for Wi-Fi's video queue (`qos`). `NUDGE_MIRROR_QOS=0`
+    /// turns it off.
+    pub qos: bool,
+    /// Use only paths of these kinds (benchmarks: e.g. Wi-Fi only, with a
+    /// cable plugged in).
+    #[doc(hidden)]
+    pub only_paths: Option<Vec<LinkKind>>,
 }
 
 impl Default for Config {
@@ -90,6 +102,9 @@ impl Default for Config {
         Self {
             pace_mbps: 200,
             drop_percent: 0.0,
+            netsim: Impairment::from_env(),
+            qos: qos::wanted(),
+            only_paths: None,
         }
     }
 }
@@ -128,6 +143,8 @@ pub struct Stats {
     pub rejected_packets: u64,
     /// Fragments thrown away on purpose (`Config::drop_percent`).
     pub dropped_on_purpose: u64,
+    /// What the simulated network did to what this side received (`Config::netsim`).
+    pub netsim: Option<NetSimStats>,
 }
 
 enum Command {
@@ -161,7 +178,7 @@ impl Session {
     }
 
     async fn start<C: Control>(mut control: C, config: Config, initiator: bool) -> Result<Self> {
-        let socket = bind_udp()?;
+        let socket = bind_udp(config.qos)?;
         let port = socket.local_addr()?.port();
         let nets = link::local_nets();
         let candidates: Vec<Ipv4Addr> = nets.iter().map(|n| n.ip).take(MAX_CANDIDATES).collect();
@@ -199,6 +216,9 @@ impl Session {
         let (send_key, recv_key) = if initiator { (a, b) } else { (b, a) };
 
         let mut paths = Paths::default();
+        if let Some(kinds) = config.only_paths.clone() {
+            paths.only(kinds);
+        }
         // The address the TLS connection uses is known to work.
         if let Some(ip) = control.peer_ip() {
             let kind = link::kind_toward(&nets, ip).unwrap_or(LinkKind::Other);
@@ -246,6 +266,13 @@ impl Session {
             stats: stats.clone(),
             epoch,
             drop_percent: config.drop_percent,
+            netsim: config.netsim.map(|c| {
+                if !c.is_none() {
+                    log::info!("realtime: simulated network on what this side receives: {c:?}");
+                }
+                NetSim::new(c, initiator as u64)
+            }),
+            qos: config.qos.then(qos::Flows::default),
             rng: 0x9E37_79B9_7F4A_7C15,
             local: Stats::default(),
             timer_late_us: 0,
@@ -419,7 +446,7 @@ async fn watch_nets(mut last: Vec<link::LocalNet>, tx: mpsc::UnboundedSender<Vec
     }
 }
 
-fn bind_udp() -> Result<UdpSocket> {
+fn bind_udp(mark: bool) -> Result<UdpSocket> {
     let s = socket2::Socket::new(
         socket2::Domain::IPV4,
         socket2::Type::DGRAM,
@@ -429,6 +456,9 @@ fn bind_udp() -> Result<UdpSocket> {
     let _ = s.set_recv_buffer_size(4 << 20);
     let _ = s.set_send_buffer_size(4 << 20);
     s.bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())?;
+    if mark {
+        qos::mark_socket(&s);
+    }
     s.set_nonblocking(true)?;
     Ok(UdpSocket::from_std(s.into())?)
 }
@@ -509,6 +539,9 @@ struct Driver<C> {
     stats: Arc<Mutex<Stats>>,
     epoch: Instant,
     drop_percent: f64,
+    netsim: Option<NetSim>,
+    /// Per-destination QoS marking (Windows), when on.
+    qos: Option<qos::Flows>,
     rng: u64,
     /// Counters kept here; `stats` gets a copy after each round.
     local: Stats,
@@ -533,7 +566,21 @@ impl<C: Control> Driver<C> {
                 self.say_bye().await;
                 break;
             }
-            let wake = self.housekeeping(now).await;
+            // Packets the simulated network delivers now.
+            let mut ended = false;
+            while let Some((from, mut data)) = self.netsim.as_mut().and_then(|n| n.take_due(now)) {
+                if !self.on_packet(&mut data, from).await {
+                    ended = true;
+                    break;
+                }
+            }
+            if ended {
+                break;
+            }
+            let mut wake = self.housekeeping(now).await;
+            if let Some(t) = self.netsim.as_ref().and_then(NetSim::next_at) {
+                wake = wake.min(t.max(now + 50));
+            }
             self.publish();
             if self.ending {
                 break;
@@ -574,7 +621,10 @@ impl<C: Control> Driver<C> {
                     // Errors here are mostly Windows' "connection reset" after
                     // an ICMP unreachable: not fatal.
                     if let Ok((n, from)) = r {
-                        if !self.on_packet(&mut buf[..n], from).await {
+                        let now = self.now();
+                        if let Some(sim) = self.netsim.as_mut() {
+                            sim.arrive(now, from, buf[..n].to_vec());
+                        } else if !self.on_packet(&mut buf[..n], from).await {
                             break;
                         }
                     }
@@ -620,6 +670,9 @@ impl<C: Control> Driver<C> {
     }
 
     async fn send_to(&mut self, msg: &[u8], to: SocketAddr) {
+        if let Some(q) = self.qos.as_mut() {
+            q.before_send(&self.socket, to);
+        }
         let packet = self.sealer.seal(msg);
         let _ = self.socket.send_to(&packet, to).await;
     }
@@ -851,6 +904,7 @@ impl<C: Control> Driver<C> {
         s.rtt_latest_us = self.local.rtt_latest_us;
         s.rejected_packets = self.local.rejected_packets;
         s.dropped_on_purpose = self.local.dropped_on_purpose;
+        s.netsim = self.netsim.as_ref().map(|n| n.stats);
     }
 }
 

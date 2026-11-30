@@ -59,10 +59,10 @@ void main() {
     expect(off.directSpeed, isNull);
   });
 
-  test('screen sharing feel follows the round trip and its spread', () {
+  test('screen sharing feel follows the delay it shows', () {
     final cable = ConnectionEstimate(_link(path: 'usb', rtts: [1, 1, 1, 2, 2]), LocalNetwork.unknown);
     expect(cable.mirrorFeel, 'Smooth');
-    final busy = ConnectionEstimate(_link(rtts: [20, 40, 60, 120, 200]), LocalNetwork.unknown);
+    final busy = ConnectionEstimate(_link(rtts: [60, 80, 100, 150, 250]), LocalNetwork.unknown);
     expect(busy.mirrorFeel, 'Laggy');
   });
 
@@ -73,6 +73,25 @@ void main() {
     expect(tips.any((t) => t.contains('Weak')), isTrue);
   });
 
+  test('the same delay always gets the same colour, whatever the spread', () {
+    // ~30 ms shown on both: one steady, one with spikes.
+    final steady = ConnectionEstimate(_link(rtts: [11, 12, 12, 12, 13]), LocalNetwork.unknown);
+    final spiky = ConnectionEstimate(_link(rtts: [8, 12, 12, 40, 90]), LocalNetwork.unknown);
+    expect(steady.screenMs.round(), spiky.screenMs.round());
+    expect(steady.sharingHealth, Health.good);
+    expect(spiky.sharingHealth, Health.good);
+    expect(spiky.stabilityHealth, Health.poor);
+    // The colour follows the rounded number on screen: 35 is still green.
+    expect(ConnectionEstimate(_link(rtts: [21, 21, 21]), LocalNetwork.unknown).sharingHealth, Health.good);
+  });
+
+  test('one stray sample barely moves the spread', () {
+    final rtts = [for (var i = 0; i < 15; i++) 10.0 + i % 3]..[7] = 180;
+    final e = ConnectionEstimate(_link(rtts: rtts), LocalNetwork.unknown);
+    expect(e.rttMs, lessThan(13));
+    expect(e.jitterMs, lessThan(5));
+  });
+
   test('each tile has its own rating: cable all good, busy Wi-Fi poor', () {
     final cable = ConnectionEstimate(
       _link(path: 'usb', rtts: [1, 1, 1, 2, 2], speed: 35e6, measured: true),
@@ -81,7 +100,7 @@ void main() {
     expect(cable.filesHealth, Health.good);
     expect(cable.sharingHealth, Health.good);
     expect(cable.stabilityHealth, Health.good);
-    final busy = ConnectionEstimate(_link(rtts: [20, 40, 60, 120, 200]), LocalNetwork.unknown);
+    final busy = ConnectionEstimate(_link(rtts: [60, 80, 100, 150, 250]), LocalNetwork.unknown);
     expect(busy.sharingHealth, Health.poor);
     expect(busy.stabilityHealth, Health.poor);
     expect(busy.stability, 'Unsteady');

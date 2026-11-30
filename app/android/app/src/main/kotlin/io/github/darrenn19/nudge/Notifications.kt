@@ -271,7 +271,7 @@ object Notifications {
      * The PC wants to play this phone's sound, and Android needs the
      * record-audio permission for that: asked once, from here.
      */
-    fun audioSetup(context: Context, with: String?): Notification {
+    fun audioSetup(context: Context, with: String?, forRecording: Boolean = false): Notification {
         val open = PendingIntent.getActivity(
             context,
             AUDIO_SETUP_ID,
@@ -281,7 +281,7 @@ object Notifications {
         val who = with ?: "your computer"
         return NotificationCompat.Builder(context, OFFERS)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("Play this phone's sound on $who?")
+            .setContentTitle(if (forRecording) "Record this phone's sound too?" else "Play this phone's sound on $who?")
             .setContentText("Android asks once for permission to capture it")
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)

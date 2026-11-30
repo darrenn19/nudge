@@ -36,6 +36,11 @@
     <!-- Mirroring: the phone's sound on the PC (playback capture needs it;
          asked the first time the PC asks for the sound). -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Keeping the phone silent while the PC plays its sound (PhoneSound). -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Moving media off Bluetooth headphones meanwhile (MediaRouter2 asks for both). -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Keeping the CPU and Wi-Fi awake while files move with the screen off. -->
@@ -231,6 +236,17 @@
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT"/>
             <data android:mimeType="text/plain"/>
+        </intent>
+        <!-- The home screen: mirroring's rotate button leaves it upright. -->
+        <intent>
+            <action android:name="android.intent.action.MAIN"/>
+            <category android:name="android.intent.category.HOME"/>
+        </intent>
+        <!-- Apps with a launcher icon: mirroring reads whether the screen in
+             front keeps one orientation (ControlService.orientationFixed). -->
+        <intent>
+            <action android:name="android.intent.action.MAIN"/>
+            <category android:name="android.intent.category.LAUNCHER"/>
         </intent>
     </queries>
 </manifest>

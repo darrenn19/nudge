@@ -39,7 +39,16 @@ class ConnectionEstimate {
   final bool directLinkAllowed;
 
   double get rttMs => _sorted.isEmpty ? 0 : _sorted[_sorted.length ~/ 2];
-  double get jitterMs => _sorted.isEmpty ? 0 : _sorted.last - _sorted.first;
+
+  /// How much the round trip wanders: 90th percentile minus 10th, so one
+  /// stray sample (a Wi-Fi retry, a busy moment on either device) doesn't
+  /// swing the reading from check to check.
+  double get jitterMs {
+    final n = _sorted.length;
+    if (n == 0) return 0;
+    return _sorted[math.min(n * 9 ~/ 10, n - 1)] - _sorted[n ~/ 10];
+  }
+
   late final List<double> _sorted = List.of(link.roundTripsMs)..sort();
 
   /// Bytes per second a file should move at on today's path.
@@ -100,13 +109,16 @@ class ConnectionEstimate {
     Health.poor => 'Laggy',
   };
 
-  /// Each tile's colour.
+  /// Each tile's colour, from the number the tile shows and nothing else,
+  /// so the same reading always gets the same colour (steadiness has its
+  /// own tile).
   Health get filesHealth =>
       speed >= 15e6 ? Health.good : (speed >= 5e6 ? Health.fair : Health.poor);
 
   Health get sharingHealth {
-    if (screenMs <= 35 && jitterMs < 15) return Health.good;
-    if (screenMs <= 60 && jitterMs < 40) return Health.fair;
+    final shown = screenMs.round();
+    if (shown <= 35) return Health.good;
+    if (shown <= 60) return Health.fair;
     return Health.poor;
   }
 

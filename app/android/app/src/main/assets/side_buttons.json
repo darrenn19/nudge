@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "about": "Where each phone's side buttons are, held upright, for drawing them on the mirror window (SideButtons.kt). from/to: share of the body's height from its top. edge: left or right as seen from the front. button: volume (a rocker, up on top), volume_up, volume_down or power. Matched by device code (Build.DEVICE), else by model number prefix (Build.MODEL). Measured with tools/side-buttons; source says from what.",
+  "phones": [
+    {
+      "name": "Galaxy S24",
+      "devices": ["e1q", "e1s"],
+      "models": ["SM-S921", "SCG25", "SC-51E"],
+      "source": "checked against the phone (2026-11-28)",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.215, "to": 0.385 },
+        { "button": "power", "edge": "right", "from": 0.425, "to": 0.51 }
+      ]
+    }
+  ]
+}

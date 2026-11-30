@@ -9,6 +9,7 @@
 //! closes the window.
 
 mod audio;
+mod media;
 mod chrome;
 mod control;
 mod game;
@@ -17,11 +18,13 @@ mod touchpad;
 mod video;
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::WindowsAndMessaging::{MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, QS_ALLINPUT};
 
@@ -93,6 +96,11 @@ pub(crate) fn show(mut session: Session, title: String) {
     // From the window: mouse and keyboard, for the phone (`control`).
     let (input_tx, mut input_rx) = tokio_mpsc::unbounded_channel::<Input>();
     let epoch = session.instant_of(0);
+    // Not the last phone's: this one says its own (`Input::Screen`).
+    chrome::set_screen(None);
+    chrome::set_buttons(Vec::new());
+    chrome::set_recording(false);
+    chrome::set_rotatable(true);
 
     runtime().spawn(async move {
         // The phone's sound, once it sends some (`audio`).
@@ -128,6 +136,38 @@ pub(crate) fn show(mut session: Session, title: String) {
                                 log::info!("mirror audio: stays on the phone, on its {name}");
                             }
                             audio::set_stays(name);
+                        }
+                        (input::STREAM, Some(Input::Playing(on))) => media::set_playing(on),
+                        (input::STREAM, Some(Input::Volume(steps))) => {
+                            if let Some(s) = &speaker {
+                                s.turn(steps);
+                            }
+                        }
+                        (input::STREAM, Some(Input::Buttons(places))) => {
+                            log::info!("mirror: the phone's side buttons: {places:?}");
+                            chrome::set_buttons(places);
+                            woken.signal();
+                        }
+                        (input::STREAM, Some(Input::Rotatable(on))) => {
+                            log::info!("mirror: the app in front {}", if on { "may be turned" } else { "keeps its orientation" });
+                            chrome::set_rotatable(on);
+                            woken.signal();
+                        }
+                        (input::STREAM, Some(Input::Recording(on))) => {
+                            log::info!("mirror: the phone {} recording", if on { "is" } else { "stopped" });
+                            chrome::set_recording(on);
+                            woken.signal();
+                        }
+                        (input::STREAM, Some(Input::Screen(shape))) => {
+                            log::info!(
+                                "mirror: the phone's screen: {} x {} px, corners {:?}, {} cut-out(s)",
+                                shape.width,
+                                shape.height,
+                                shape.radii,
+                                shape.cutouts.len()
+                            );
+                            chrome::set_screen(Some(shape));
+                            woken.signal();
                         }
                         (input::STREAM, Some(Input::App { id, name })) => {
                             control::set_app(id, name);
@@ -209,9 +249,19 @@ fn window_loop(
     wake: &Wake,
 ) -> windows::core::Result<()> {
     let video = video::Video::new(title)?;
-    PLAYER.set(Some(Player { video, frames, back: back.clone(), epoch, stats: Latency::default(), pending: None }));
+    PLAYER.set(Some(Player {
+        video,
+        frames,
+        back: back.clone(),
+        epoch,
+        stats: Latency::default(),
+        pending: None,
+        on_screen: VecDeque::new(),
+    }));
     while video::pump() {
         control::tick();
+        media::tick(control::window());
+        chrome::tick();
         match PLAYER.with_borrow_mut(|p| p.as_mut().map(Player::step)) {
             Some(Step::Busy) => {}
             // Until a frame, a window message (input) or the next check.
@@ -220,6 +270,7 @@ fn window_loop(
         }
     }
     let started = Instant::now();
+    media::close();
     if let Some(mut p) = PLAYER.take() {
         p.stats.report("mirror session");
         video::close(&p.video);
@@ -240,6 +291,8 @@ thread_local! {
 /// in that loop calls this to keep the picture going.
 pub(super) fn step_now() {
     control::tick();
+    media::tick(control::window());
+    chrome::tick();
     PLAYER.with(|p| {
         // Busy: called from inside a step (a window message it caused).
         if let Ok(mut p) = p.try_borrow_mut()
@@ -266,9 +319,51 @@ struct Player {
     stats: Latency,
     /// The newest decoded picture, waiting for the display to be ready for it.
     pending: Option<(video::Picture, Option<u64>, u64, u64)>,
+    /// Frames handed to the display, not yet seen on it: DXGI's present
+    /// count, the performance counter then, and capture to present (µs).
+    on_screen: VecDeque<(u32, i64, u64)>,
+}
+
+/// The performance counter now, and its ticks per second.
+fn qpc() -> (i64, i64) {
+    let (mut now, mut freq) = (0, 1);
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut now);
+        let _ = QueryPerformanceFrequency(&mut freq);
+    }
+    (now, freq)
 }
 
 impl Player {
+    /// When frames reached the screen (`present` returning is earlier: the
+    /// compositor and the refresh come after it).
+    fn check_on_screen(&mut self) {
+        if self.on_screen.is_empty() {
+            return;
+        }
+        let Some((count, at)) = self.video.displayed() else { return };
+        let freq = qpc().1;
+        while let Some(&(n, presented, to_present)) = self.on_screen.front() {
+            // Counts wrap only after years of frames; a newer one means this
+            // one was replaced before it was ever shown.
+            if n > count {
+                break;
+            }
+            self.on_screen.pop_front();
+            if n == count && at >= presented {
+                let after = ((at - presented) as i128 * 1_000_000 / freq as i128) as u64;
+                // Anything longer is a statistics hiccup (minimized, resized).
+                if after < 200_000 {
+                    self.stats.on_screen(to_present + after, after);
+                }
+            }
+        }
+        // The display stopped reporting: don't keep a growing list.
+        while self.on_screen.len() > 120 {
+            self.on_screen.pop_front();
+        }
+    }
+
     fn now_us(&self) -> u64 {
         self.epoch.elapsed().as_micros() as u64
     }
@@ -316,6 +411,9 @@ impl Player {
                     self.stats.shown(shown);
                     if let Some(c) = captured {
                         self.stats.add(shown.saturating_sub(c), arrived.saturating_sub(c), shown.saturating_sub(arrived));
+                        if let Some(n) = self.video.present_count() {
+                            self.on_screen.push_back((n, qpc().0, shown.saturating_sub(c)));
+                        }
                     }
                 }
                 // Minimized, or the display still busy: kept for later (a newer one replaces it).
@@ -323,6 +421,7 @@ impl Player {
                 Err(e) => log::warn!("mirror display: {e}"),
             }
         }
+        self.check_on_screen();
         if redraw && !drawn {
             if self.pending.is_some() || !matches!(self.video.redraw(), Ok(true)) {
                 chrome::invalidate(); // with the picture waiting, or next time
@@ -343,6 +442,12 @@ struct Latency {
     /// other side's encoder and the network), and arrival to screen (here).
     there: Vec<u64>,
     here: Vec<u64>,
+    /// Frames seen on screen: capture to screen for real, and present to
+    /// screen (the compositor and the refresh); since the last report, and
+    /// the whole session's first.
+    displayed: Vec<u64>,
+    after_present: Vec<u64>,
+    all_displayed: Vec<u64>,
     since: Option<Instant>,
     /// Pictures decoded but never shown, since the last report.
     skipped: u64,
@@ -360,6 +465,12 @@ impl Latency {
         self.here.push(here);
     }
 
+    fn on_screen(&mut self, total: u64, after_present: u64) {
+        self.displayed.push(total);
+        self.all_displayed.push(total);
+        self.after_present.push(after_present);
+    }
+
     fn shown(&mut self, at: u64) {
         if self.last_shown.is_some_and(|t| at.saturating_sub(t) > 25_000) {
             self.hitches += 1;
@@ -372,15 +483,20 @@ impl Latency {
         if since.elapsed() >= every && !self.window.is_empty() {
             let fps = self.window.len() as f64 / since.elapsed().as_secs_f64();
             log::info!(
-                "mirror: {fps:.0} fps, {}; to arrival {}; arrival to screen {}; {} hitches, {} skipped",
+                "mirror: {fps:.0} fps, {}; to arrival {}; arrival to screen {}; on screen: present to display {}, capture to display {} ({} frames); {} hitches, {} skipped",
                 summary(&mut self.window),
                 brief(&mut self.there),
                 brief(&mut self.here),
+                brief(&mut self.after_present),
+                brief(&mut self.displayed),
+                self.displayed.len(),
                 self.hitches,
                 self.skipped,
             );
             self.hitches = 0;
             self.skipped = 0;
+            self.displayed.clear();
+            self.after_present.clear();
             self.window.clear();
             self.there.clear();
             self.here.clear();
@@ -391,6 +507,13 @@ impl Latency {
     fn report(&mut self, what: &str) {
         if !self.all.is_empty() {
             log::info!("{what}: {} frames shown, {}", self.all.len(), summary(&mut self.all));
+        }
+        if !self.all_displayed.is_empty() {
+            log::info!(
+                "{what}: {} frames seen on screen, to display: {}",
+                self.all_displayed.len(),
+                summary(&mut self.all_displayed)
+            );
         }
     }
 }

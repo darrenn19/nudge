@@ -17,6 +17,9 @@ import kotlin.concurrent.thread
  * RECORD_AUDIO), sent as raw PCM ([Core.mirrorSendAudio]: 48 kHz, stereo,
  * 16-bit, 10 ms at a time; `nudge_core::input::AUDIO_STREAM`).
  *
+ * The same sound also goes into a screen recording ([onPcm]); while only a
+ * recording needs it, nothing goes to the PC ([toPc] false).
+ *
  * Apps that opt out of capture (some calls, DRM video) stay silent; Android
  * decides that.
  */
@@ -29,6 +32,14 @@ class AudioCapture(private val projection: MediaProjection, private val session:
 
     @Volatile
     private var stopped = false
+
+    /** Send the sound to the PC (else it's only captured for [onPcm]). */
+    @Volatile
+    var toPc = true
+
+    /** Also handed every chunk (PCM, its length), on the capture thread; copy what's kept. */
+    @Volatile
+    var onPcm: ((ByteArray, Int) -> Unit)? = null
 
     /** False if Android refused (no permission, or capture unsupported). */
     @SuppressLint("MissingPermission") // checked by the caller
@@ -75,7 +86,8 @@ class AudioCapture(private val projection: MediaProjection, private val session:
                         if (n < 0) break
                         continue
                     }
-                    if (Core.mirrorSendAudio(session, buf, n) < 0) break
+                    onPcm?.invoke(buf, n)
+                    if (toPc && Core.mirrorSendAudio(session, buf, n) < 0) break
                     // Loudest sample, for the log: 0 means silence arrives.
                     var i = 0
                     while (i + 1 < n) {

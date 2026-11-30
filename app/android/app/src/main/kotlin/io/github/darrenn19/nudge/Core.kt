@@ -67,8 +67,31 @@ object Core {
     /** Tell the PC its sound stays on this phone, on headphones [name]; empty: it's sent again. */
     @JvmStatic external fun mirrorAudioStays(id: Long, name: String)
 
+    /** Whether media plays here, while the PC plays this phone's sound: its media buttons go by it. */
+    @JvmStatic external fun mirrorPlaying(id: Long, on: Boolean)
+
+    /** A volume button here while the PC plays this phone's sound: [steps] for the PC's volume. */
+    @JvmStatic external fun mirrorVolume(id: Long, steps: Int)
+
     /** Tell the PC which app is in front (package [app], label [name]): it keeps game controls per app. */
     @JvmStatic external fun mirrorApp(id: Long, app: String, name: String)
+
+    /**
+     * Tell the PC the screen's shape as it's turned now, in pixels: width,
+     * height, the corner radii (top left, top right, bottom right, bottom
+     * left), then each cut-out's left, top, right, bottom. It draws the phone
+     * around the picture.
+     */
+    @JvmStatic external fun mirrorScreen(id: Long, shape: IntArray)
+
+    /** Tell the PC where the side buttons are as the screen is turned now ([SideButtons.places]). */
+    @JvmStatic external fun mirrorButtons(id: Long, places: IntArray)
+
+    /** Tell the PC whether the app in front may be turned (its rotate button greys out if not). */
+    @JvmStatic external fun mirrorRotatable(id: Long, on: Boolean)
+
+    /** Tell the PC whether this phone is recording its screen now (its record button follows). */
+    @JvmStatic external fun mirrorRecording(id: Long, on: Boolean)
 
     /** End a session. */
     @JvmStatic external fun mirrorClose(id: Long)

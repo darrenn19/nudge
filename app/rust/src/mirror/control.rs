@@ -295,6 +295,10 @@ pub(super) fn set_window(hwnd: HWND, title: &str) {
     });
 }
 
+pub(super) fn window() -> Option<HWND> {
+    STATE.with_borrow(|s| s.hwnd)
+}
+
 /// From the session task: the app in front on the phone (`Input::App`).
 pub(super) fn set_app(id: String, name: String) {
     *APP.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, name));

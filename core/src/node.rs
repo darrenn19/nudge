@@ -3810,7 +3810,7 @@ mod tests {
     async fn checks_the_link_to_a_paired_device() {
         let ((laptop, _le, _ld), (phone, _pe, _pd)) = paired_pair().await;
         let check = laptop.check_link(&phone.fingerprint()).await.unwrap();
-        assert!(!check.round_trips.is_empty() && check.round_trips.len() <= 5);
+        assert!(!check.round_trips.is_empty() && check.round_trips.len() <= check::SAMPLES);
         assert!(check.round_trips.windows(2).all(|w| w[0] <= w[1]));
         assert!(check.median() < Duration::from_secs(1));
         assert!(check.expected > 0.0);

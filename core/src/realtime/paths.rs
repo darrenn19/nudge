@@ -66,11 +66,22 @@ impl Path {
 pub(super) struct Paths {
     list: Vec<Path>,
     current: Option<SocketAddr>,
+    /// Only paths of these kinds are used (`Config::only_paths`; benchmarks).
+    only: Option<Vec<LinkKind>>,
 }
 
 impl Paths {
-    /// Adds a path to try (no-op if known).
+    /// Uses only paths of these kinds from now on.
+    pub(super) fn only(&mut self, kinds: Vec<LinkKind>) {
+        self.list.retain(|p| kinds.contains(&p.kind));
+        self.only = Some(kinds);
+    }
+
+    /// Adds a path to try (no-op if known, or of a kind not allowed).
     pub(super) fn add(&mut self, remote: SocketAddr, kind: LinkKind) {
+        if self.only.as_ref().is_some_and(|k| !k.contains(&kind)) {
+            return;
+        }
         if !self.list.iter().any(|p| p.remote == remote) {
             self.list.push(Path {
                 remote,
@@ -86,6 +97,12 @@ impl Paths {
     pub(super) fn set_kind(&mut self, remote: SocketAddr, kind: LinkKind) {
         if let Some(p) = self.list.iter_mut().find(|p| p.remote == remote) {
             p.kind = kind;
+        }
+        if let Some(only) = self.only.clone() {
+            self.list.retain(|p| only.contains(&p.kind));
+            if self.current.is_some_and(|c| !self.list.iter().any(|p| p.remote == c)) {
+                self.current = None;
+            }
         }
     }
 

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Media::MediaFoundation::*;
@@ -26,7 +27,7 @@ use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
-    MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
 };
 use windows::core::{Error, Interface, PCWSTR, Result, w};
 
@@ -39,6 +40,17 @@ const WAITABLE: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITAB
 /// (a tear line at worst), instead of waiting for the next refresh: up to a
 /// refresh less delay. Where Windows supports it (`Video::tearing`).
 static TEARING: AtomicBool = AtomicBool::new(false);
+
+/// The phone-shaped window (in progress): the window has no surface of its
+/// own (`WS_EX_NOREDIRECTIONBITMAP`); the picture is a DirectComposition
+/// visual with alpha, so the desktop shows through where nothing is drawn.
+/// The phone (bezel, shadow) is drawn around the picture
+/// (`super::chrome::frame_sizes`). `NUDGE_MIRROR_SEE_THROUGH=1`.
+static SEE_THROUGH: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn see_through() -> bool {
+    SEE_THROUGH.load(Relaxed) && !is_fullscreen()
+}
 
 fn swap_flags() -> DXGI_SWAP_CHAIN_FLAG {
     if TEARING.load(Relaxed) { WAITABLE | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { WAITABLE }
@@ -72,6 +84,7 @@ const VK_F11: usize = 0x7A;
 /// own loop runs meanwhile; see `super::step_now`). Windows fires timers at
 /// most every ~10 ms.
 const STEP_TIMER: usize = 1;
+const DISPLAY_TIMER: usize = 2;
 
 const STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 
@@ -127,15 +140,112 @@ fn toggle_fullscreen(hwnd: HWND) {
 }
 
 /// What the window adds around the picture: its borders (sides and
-/// bottom) and our bar on top (Windows' own title bar is gone, see
-/// `WM_NCCALCSIZE`).
+/// bottom), our bar on top (Windows' own title bar is gone, see
+/// `WM_NCCALCSIZE`), and in the see-through window the phone drawn around
+/// the picture.
 fn chrome_size(hwnd: Option<HWND>) -> (i32, i32) {
     use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
     let dpi = unsafe { hwnd.map_or_else(|| GetDpiForSystem(), |h| GetDpiForWindow(h)) };
     let mut r = RECT::default();
     let _ = unsafe { AdjustWindowRectExForDpi(&mut r, WS_THICKFRAME, false, WINDOW_EX_STYLE(0), dpi) };
     let bar = if hwnd.is_some() && is_fullscreen() { 0 } else { super::chrome::height_for_dpi(dpi) };
-    (r.right - r.left, r.bottom + bar)
+    let m = frame_margin(dpi);
+    (r.right - r.left + 2 * m, r.bottom + bar + 2 * m)
+}
+
+/// The room around the picture for the drawn phone, each side (none
+/// unless see-through).
+fn frame_margin(dpi: u32) -> i32 {
+    if see_through() { super::chrome::frame_for_dpi(dpi).0 } else { 0 }
+}
+
+/// The work area and the whole of the monitor `r` is (mostly) on.
+fn monitor_of(r: &RECT) -> Option<(RECT, RECT)> {
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST), &mut mi) }
+        .as_bool()
+        .then_some((mi.rcWork, mi.rcMonitor))
+}
+
+fn cover(hwnd: HWND, m: RECT) {
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/// The window at a new scale: about as big as Windows suggests, in the
+/// picture's shape (the bar and frame don't scale quite like the rest), and
+/// no bigger than its monitor.
+fn dpi_changed(hwnd: HWND, suggested: RECT) {
+    super::chrome::invalidate();
+    let Some((work, monitor)) = monitor_of(&suggested) else { return };
+    if is_fullscreen() {
+        return cover(hwnd, monitor);
+    }
+    let Some(picture) = ASPECT.get().filter(|_| !unsafe { IsZoomed(hwnd) }.as_bool()) else {
+        return cover(hwnd, suggested);
+    };
+    // Fitted to the screen: still.
+    if let Some((before, _)) = UNFIT.get().filter(|(_, fitted)| {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() && r == *fitted
+    }) {
+        return fit_screen(hwnd, before);
+    }
+    // Made smaller than it should be by the last screen: not from that size.
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as i32;
+    let mut now = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut now) };
+    let size = (now.right - now.left, now.bottom - now.top);
+    let mut at = suggested;
+    if let Some((got, (w, h), was)) = SQUEEZED.take()
+        && got == size
+        && was > 0
+    {
+        at.right = at.left + w * dpi / was;
+        at.bottom = at.top + h * dpi / was;
+    }
+    place_in_shape(hwnd, picture, at, work);
+    let want = (at.right - at.left, at.bottom - at.top);
+    let _ = unsafe { GetWindowRect(hwnd, &mut now) };
+    let got = (now.right - now.left, now.bottom - now.top);
+    if got.1 < want.1 - 8 && got.0 < want.0 - 8 {
+        SQUEEZED.set(Some((got, want, dpi)));
+    }
+}
+
+/// Puts the window at `at` (its top left kept if it can be), in `picture`'s
+/// shape and inside `work`.
+fn place_in_shape(hwnd: HWND, picture: (i32, i32), at: RECT, work: RECT) {
+    let (pw, ph) = (picture.0 as f64, picture.1 as f64);
+    let (fw, fh) = chrome_size(Some(hwnd));
+    let room = |outer: i32, around: i32| (outer - around).max(1) as f64;
+    let scale = (room(at.bottom - at.top, fh) / ph)
+        .min(room(at.right - at.left, fw) / pw)
+        .min(room(work.bottom - work.top, fh) / ph)
+        .min(room(work.right - work.left, fw) / pw);
+    let (w, h) = ((pw * scale).round() as i32 + fw, (ph * scale).round() as i32 + fh);
+    let x = at.left.min(work.right - w).max(work.left);
+    let y = at.top.min(work.bottom - h).max(work.top);
+    log::info!("mirror window: scale {}%: {x},{y} {w}x{h}", unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } * 100 / 96);
+    cover(hwnd, RECT { left: x, top: y, right: x + w, bottom: y + h });
+}
+
+/// After the displays changed: not bigger than the screen, and on it.
+fn keep_on_screen(hwnd: HWND) {
+    let mut now = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut now) }.is_err() || unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() } {
+        return;
+    }
+    let Some((work, monitor)) = monitor_of(&now) else { return };
+    if is_fullscreen() {
+        return cover(hwnd, monitor);
+    }
+    let Some(picture) = ASPECT.get() else { return };
+    let over = now.left < work.left || now.top < work.top || now.right > work.right || now.bottom > work.bottom;
+    if over {
+        place_in_shape(hwnd, picture, now, work);
+    }
 }
 
 /// Keeps a window being resized by hand in the picture's shape.
@@ -169,6 +279,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_SIZE => {
             RESIZED.store(true, Relaxed);
             super::chrome::invalidate();
+            LRESULT(0)
+        }
+        // Another scale: this monitor's changed, or the window was dragged
+        // to a monitor with its own. The pill and the frame are drawn at it.
+        WM_DPICHANGED => {
+            dpi_changed(hwnd, unsafe { *(lp.0 as *const RECT) });
+            LRESULT(0)
+        }
+        // Another resolution, a monitor gone: once Windows has moved the windows.
+        WM_DISPLAYCHANGE => {
+            unsafe { SetTimer(hwnd, DISPLAY_TIMER, 300, None) };
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        WM_TIMER if wp.0 == DISPLAY_TIMER => {
+            let _ = unsafe { KillTimer(hwnd, DISPLAY_TIMER) };
+            keep_on_screen(hwnd);
             LRESULT(0)
         }
         WM_ACTIVATE | WM_SETTEXT | WM_SETTINGCHANGE | WM_THEMECHANGED => {
@@ -259,7 +385,13 @@ fn client_xy(lp: LPARAM) -> (i32, i32) {
 fn frame(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     use super::chrome::{self, Part};
     if is_fullscreen() && msg != WM_NCCALCSIZE {
+        super::chrome::close_menu();
         return None;
+    }
+    if chrome::menu_open()
+        && let Some(r) = menu_input(hwnd, msg, wp, lp)
+    {
+        return Some(r);
     }
     match msg {
         // The client area takes the title bar's place; the sides and
@@ -284,6 +416,36 @@ fn frame(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let (sx, sy) = client_xy(lp);
             let mut pt = POINT { x: sx, y: sy };
             let _ = ScreenToClient(hwnd, &mut pt);
+            // The pill (it reaches below the strip it sits in): its buttons
+            // are clicks; the rest of it, the strip, and the phone's frame
+            // (not its side buttons) drag the window.
+            if see_through() {
+                if chrome::part_at(hwnd, pt.x, pt.y).is_some() || chrome::side_at(pt.x, pt.y).is_some() {
+                    return Some(LRESULT(HTCLIENT as isize));
+                }
+                if chrome::on_pill(hwnd, pt.x, pt.y) {
+                    return Some(LRESULT(HTCAPTION as isize));
+                }
+                // The ring around the phone resizes it (keeping its shape).
+                if !IsZoomed(hwnd).as_bool()
+                    && let Some(side) = chrome::ring_at(pt.x, pt.y)
+                {
+                    return Some(LRESULT(match side {
+                        (-1, -1) => HTTOPLEFT,
+                        (1, -1) => HTTOPRIGHT,
+                        (-1, 1) => HTBOTTOMLEFT,
+                        (1, 1) => HTBOTTOMRIGHT,
+                        (-1, _) => HTLEFT,
+                        (1, _) => HTRIGHT,
+                        (_, -1) => HTTOP,
+                        _ => HTBOTTOM,
+                    } as isize));
+                }
+                if pt.y < chrome::height(hwnd) || chrome::on_frame(pt.x, pt.y) {
+                    return Some(LRESULT(HTCAPTION as isize));
+                }
+                return Some(hit);
+            }
             if pt.y >= chrome::height(hwnd) {
                 return Some(hit);
             }
@@ -297,7 +459,7 @@ fn frame(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 Some(Part::Min) => HTMINBUTTON,
                 Some(Part::Max) => HTMAXBUTTON,
                 Some(Part::Close) => HTCLOSE,
-                Some(Part::Back | Part::More) => HTCLIENT,
+                Some(_) => HTCLIENT,
                 None => HTCAPTION,
             } as isize))
         },
@@ -343,11 +505,33 @@ fn frame(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(LRESULT(0))
         }
-        // Back and "...": in the client area, above the picture.
+        // Back and "..." (the pill: every button): in the client area,
+        // above the picture.
+        // The phone's side buttons (drawn on its frame): theirs, not the phone's.
+        WM_MOUSEMOVE if see_through() && (chrome::side_pressed() || chrome::side_at(client_xy(lp).0, client_xy(lp).1).is_some()) => {
+            let (x, y) = client_xy(lp);
+            chrome::set_side_hover(chrome::side_at(x, y));
+            track_leave(hwnd, false);
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if see_through() && chrome::side_at(client_xy(lp).0, client_xy(lp).1).is_some() => {
+            let (x, y) = client_xy(lp);
+            if let Some(i) = chrome::side_at(x, y) {
+                chrome::side_press(i);
+                unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd) };
+            }
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP if chrome::side_pressed() => {
+            chrome::side_release();
+            let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
+            Some(LRESULT(0))
+        }
         WM_MOUSEMOVE => {
             let (x, y) = client_xy(lp);
+            chrome::set_side_hover(None);
             match chrome::part_at(hwnd, x, y) {
-                Some(p @ (Part::Back | Part::More)) => {
+                Some(p) if p.ours(see_through()) => {
                     chrome::set_hover(Some(p));
                     track_leave(hwnd, false);
                     // Not a drag on the phone: unless one is under way.
@@ -362,12 +546,13 @@ fn frame(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_MOUSELEAVE => {
             chrome::set_hover(None);
             chrome::set_pressed(None);
+            chrome::set_side_hover(None);
             None
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = client_xy(lp);
             match chrome::part_at(hwnd, x, y) {
-                Some(p @ (Part::Back | Part::More)) => {
+                Some(p) if p.ours(see_through()) => {
                     chrome::set_pressed(Some(p));
                     Some(LRESULT(0))
                 }
@@ -376,17 +561,225 @@ fn frame(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_LBUTTONUP => {
             let (x, y) = client_xy(lp);
-            let Some(p @ (Part::Back | Part::More)) = chrome::pressed() else { return None };
+            let p = chrome::pressed().filter(|p| p.ours(see_through()))?;
             chrome::set_pressed(None);
             if chrome::part_at(hwnd, x, y) == Some(p) {
-                match p {
-                    Part::Back => super::control::back(),
-                    _ => more_menu(hwnd),
-                }
+                chrome::set_hover(None);
+                act(hwnd, p);
             }
             Some(LRESULT(0))
         }
         _ => None,
+    }
+}
+
+/// While the phone-shaped window's "..." menu is open: the mouse and keys
+/// work it, and nothing reaches the phone. A click elsewhere, Esc, or the
+/// window losing focus closes it. `None`: carry on as usual.
+fn menu_input(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    use super::chrome::{self, Part};
+    const VK_UP: usize = 0x26;
+    const VK_DOWN: usize = 0x28;
+    const VK_SPACE: usize = 0x20;
+    let done = Some(LRESULT(0));
+    // "..." itself: its own click closes the menu (`act`).
+    let on_more = |x, y| chrome::part_at(hwnd, x, y) == Some(Part::More);
+    match msg {
+        WM_NCHITTEST => {
+            let (sx, sy) = client_xy(lp);
+            let mut pt = POINT { x: sx, y: sy };
+            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+            chrome::menu_at(hwnd, pt.x, pt.y).map(|_| LRESULT(HTCLIENT as isize))
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = client_xy(lp);
+            match chrome::menu_at(hwnd, x, y) {
+                Some(row) => {
+                    chrome::set_menu_hover(row);
+                    done
+                }
+                None if chrome::part_at(hwnd, x, y).is_some() => None,
+                None => done,
+            }
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let (x, y) = client_xy(lp);
+            match chrome::menu_at(hwnd, x, y) {
+                Some(row) => {
+                    chrome::set_menu_pressed(row);
+                    done
+                }
+                None if on_more(x, y) => None,
+                None => {
+                    chrome::close_menu();
+                    done
+                }
+            }
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = client_xy(lp);
+            match chrome::menu_pressed() {
+                Some(id) => {
+                    chrome::set_menu_pressed(None);
+                    if chrome::menu_at(hwnd, x, y) == Some(Some(id)) {
+                        chrome::close_menu();
+                        menu_choose(hwnd, id);
+                    }
+                    done
+                }
+                None if on_more(x, y) => None,
+                None => done,
+            }
+        }
+        WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            chrome::close_menu();
+            done
+        }
+        WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP | WM_CHAR => done,
+        WM_KEYDOWN => {
+            match wp.0 {
+                VK_ESCAPE => chrome::close_menu(),
+                VK_UP => chrome::menu_step(hwnd, -1),
+                VK_DOWN => chrome::menu_step(hwnd, 1),
+                VK_RETURN | VK_SPACE => {
+                    if let Some(id) = chrome::menu_hover() {
+                        chrome::close_menu();
+                        menu_choose(hwnd, id);
+                    }
+                }
+                _ => {}
+            }
+            done
+        }
+        WM_ACTIVATE if wp.0 & 0xFFFF == 0 => {
+            chrome::close_menu();
+            None
+        }
+        WM_KILLFOCUS | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_ENTERSIZEMOVE => {
+            log::info!("mirror menu: message {msg:#x}");
+            chrome::close_menu();
+            None
+        }
+        _ => None,
+    }
+}
+
+/// A click on one of our buttons (the bar's Back and "...", the pill's).
+fn act(hwnd: HWND, part: super::chrome::Part) {
+    use super::chrome::{self, Part};
+    use nudge_core::input::{Capture, Input};
+    let command = |c: u32| unsafe {
+        let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(c as usize), LPARAM(0));
+    };
+    match part {
+        Part::Back => super::control::back(),
+        Part::More => more_menu(hwnd),
+        Part::Min => command(SC_MINIMIZE),
+        Part::Max => command(if unsafe { IsZoomed(hwnd).as_bool() } { SC_RESTORE } else { SC_MAXIMIZE }),
+        Part::Close => command(SC_CLOSE),
+        Part::Fit => toggle_fit(hwnd),
+        Part::Rotate if !chrome::rotatable() => {} // the app in front keeps its orientation
+        Part::Rotate => {
+            log::info!("mirror: asking the phone to turn");
+            super::control::send_input(Input::Rotate);
+        }
+        Part::Screenshot => {
+            log::info!("mirror: asking the phone for a screenshot");
+            super::control::send_input(Input::Capture(Capture::Screenshot));
+            chrome::flash(Part::Screenshot);
+        }
+        Part::Record => {
+            // Shown at once; the phone confirms (`Input::Recording`).
+            let on = !chrome::recording();
+            log::info!("mirror: asking the phone to {} recording", if on { "start" } else { "stop" });
+            super::control::send_input(Input::Capture(if on { Capture::StartRecording } else { Capture::StopRecording }));
+            chrome::set_recording(on);
+        }
+    }
+}
+
+thread_local! {
+    /// A screen too small for the window at its scale: the size it got, the
+    /// one it should have had, and at which DPI.
+    static SQUEEZED: Cell<Option<((i32, i32), (i32, i32), i32)>> = const { Cell::new(None) };
+    /// Before "fit": where the window was, and where fitting put it (a
+    /// press while it's still there goes back).
+    static UNFIT: Cell<Option<(RECT, RECT)>> = const { Cell::new(None) };
+}
+
+/// `hwnd` is where "fit" put it.
+pub(super) fn is_fitted(hwnd: HWND) -> bool {
+    UNFIT.get().is_some_and(|(_, fitted)| {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() && r == fitted
+    })
+}
+
+/// The phone as big as the screen allows (centred), or back to where it
+/// was before.
+fn toggle_fit(hwnd: HWND) {
+    unsafe {
+        let mut now = RECT::default();
+        if GetWindowRect(hwnd, &mut now).is_err() {
+            return;
+        }
+        if let Some((before, fitted)) = UNFIT.get()
+            && fitted == now
+        {
+            log::info!("mirror window: back from fitting");
+            UNFIT.set(None);
+            let _ = SetWindowPos(hwnd, None, before.left, before.top, before.right - before.left, before.bottom - before.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            super::chrome::invalidate();
+            return;
+        }
+        fit_screen(hwnd, now);
+    }
+}
+
+/// "Reset size": the size the window opens at (the phone 96% of the screen's
+/// height, or width when turned), centred on its screen; "fit" forgotten.
+fn reset_size(hwnd: HWND) {
+    let Some((pw, ph)) = ASPECT.get() else { return };
+    UNFIT.set(None);
+    unsafe {
+        let area = work_area(Some(hwnd));
+        let (fw, fh) = chrome_size(Some(hwnd));
+        let room_w = (area.right - area.left) as f64 * 0.96 - fw as f64;
+        let room_h = (area.bottom - area.top) as f64 * 0.96 - fh as f64;
+        let scale = (room_w / pw as f64).min(room_h / ph as f64);
+        let (w, h) = ((pw as f64 * scale) as i32 + fw, (ph as f64 * scale) as i32 + fh);
+        let x = (area.left + area.right) / 2 - w / 2;
+        let y = (area.top + area.bottom) / 2 - h / 2;
+        log::info!("mirror window: size reset: {x},{y} {w}x{h}");
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    super::chrome::invalidate();
+}
+
+/// Fits the window to the screen; `before`: where "fit" again goes back to.
+fn fit_screen(hwnd: HWND, before: RECT) {
+    unsafe {
+        let now = before;
+        let Some((pw, ph)) = ASPECT.get() else { return };
+        // Not capped at the picture's size: the phone sends a bigger one
+        // once it's shown bigger (`Input::View`).
+        let area = work_area(Some(hwnd));
+        let (fw, fh) = chrome_size(Some(hwnd));
+        let room_w = (area.right - area.left - fw) as f64;
+        let room_h = (area.bottom - area.top - fh) as f64;
+        let scale = (room_w / pw as f64).min(room_h / ph as f64);
+        let (w, h) = ((pw as f64 * scale) as i32 + fw, (ph as f64 * scale) as i32 + fh);
+        let x = (area.left + area.right) / 2 - w / 2;
+        let y = area.top + (area.bottom - area.top - h) / 2;
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        let mut fitted = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut fitted);
+        log::info!(
+            "mirror window: fit to the screen: asked {x},{y} {w}x{h}, got {},{} - {},{} (work area {},{} - {},{})",
+            fitted.left, fitted.top, fitted.right, fitted.bottom, area.left, area.top, area.right, area.bottom
+        );
+        UNFIT.set(Some((now, fitted)));
+        super::chrome::invalidate();
     }
 }
 
@@ -411,9 +804,90 @@ const MENU_AUDIO: usize = 0x40;
 const MENU_STOP: usize = 0x50;
 const MENU_EDIT_GAME: usize = 0x60;
 const MENU_SHOW_KEYS: usize = 0x70;
+const MENU_RESET_SIZE: usize = 0x80;
 
 /// "...": the window's settings.
+/// A row of the phone-shaped window's own "..." menu (`super::chrome`).
+pub(super) struct MenuItem {
+    pub id: usize,
+    pub label: String,
+    /// Its shortcut, shown dimmed on the right.
+    pub key: &'static str,
+    pub checked: bool,
+    pub enabled: bool,
+    /// A line of information under the one before (not chosen).
+    pub note: bool,
+    /// A thin line above it.
+    pub line_before: bool,
+    /// Ends something (red).
+    pub danger: bool,
+    /// Part of game mode while it's on (green), so the menu shows at a glance that it is.
+    pub game: bool,
+}
+
+/// The "..." menu's rows, as things are now.
+pub(super) fn menu_items(hwnd: HWND) -> Vec<MenuItem> {
+    let on_top = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0;
+    let audio = super::audio::wanted();
+    let game = super::control::game();
+    let item = |id, label: &str, key, checked, line_before| MenuItem {
+        id,
+        label: label.into(),
+        key,
+        checked,
+        enabled: true,
+        note: false,
+        line_before,
+        danger: false,
+        game: false,
+    };
+    let mut v = vec![
+        MenuItem { game, ..item(MENU_GAME, "Game mode", "F2", game, false) },
+        MenuItem { game, ..item(MENU_EDIT_GAME, "Edit game controls", "F3", super::control::editing(), false) },
+        MenuItem { enabled: game, game, ..item(MENU_SHOW_KEYS, "Show game controls", "", !super::settings::get().hide_keys, false) },
+        // No "Full screen" here (F11 still does it).
+        item(MENU_ON_TOP, "Keep on top", "", on_top, true),
+        item(MENU_RESET_SIZE, "Reset size", "", false, false),
+        item(MENU_AUDIO, "Phone audio on this PC", "", audio, true),
+    ];
+    if let Some(name) = audio.then(super::audio::stays).flatten() {
+        v.push(MenuItem { enabled: false, note: true, ..item(0, &format!("Playing on the phone's {name}"), "", false, false) });
+    }
+    v.push(MenuItem { danger: true, ..item(MENU_STOP, "Stop sharing", "", false, true) });
+    v
+}
+
+/// A row of the "..." menu was chosen (either menu).
+pub(super) fn menu_choose(hwnd: HWND, id: usize) {
+    unsafe {
+        match id {
+            MENU_GAME => super::control::toggle_game(),
+            MENU_EDIT_GAME => super::control::toggle_editor(),
+            MENU_SHOW_KEYS => super::settings::change(|s| s.hide_keys = !s.hide_keys),
+            MENU_FULLSCREEN => toggle_fullscreen(hwnd),
+            MENU_ON_TOP => {
+                let on_top = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0;
+                let z = if on_top { HWND_NOTOPMOST } else { HWND_TOPMOST };
+                let _ = SetWindowPos(hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                super::settings::change(|s| s.on_top = !on_top);
+            }
+            MENU_AUDIO => super::audio::set_wanted(!super::audio::wanted()),
+            MENU_RESET_SIZE => reset_size(hwnd),
+            MENU_STOP => {
+                let _ = DestroyWindow(hwnd);
+            }
+            _ => {}
+        }
+    }
+    super::chrome::invalidate();
+}
+
 fn more_menu(hwnd: HWND) {
+    // The phone-shaped window draws its own, inside the window.
+    if see_through() {
+        super::chrome::toggle_menu();
+        return;
+    }
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
@@ -447,23 +921,7 @@ fn more_menu(hwnd: HWND) {
         let _ = ClientToScreen(hwnd, &mut pt);
         let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, hwnd, None);
         let _ = DestroyMenu(menu);
-        match chosen.0 as usize {
-            MENU_GAME => super::control::toggle_game(),
-            MENU_EDIT_GAME => super::control::toggle_editor(),
-            MENU_SHOW_KEYS => super::settings::change(|s| s.hide_keys = shown),
-            MENU_FULLSCREEN => toggle_fullscreen(hwnd),
-            MENU_ON_TOP => {
-                let z = if on_top { HWND_NOTOPMOST } else { HWND_TOPMOST };
-                let _ = SetWindowPos(hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                super::settings::change(|s| s.on_top = !on_top);
-            }
-            MENU_AUDIO => super::audio::set_wanted(!audio),
-            MENU_STOP => {
-                let _ = DestroyWindow(hwnd);
-            }
-            _ => {}
-        }
-        super::chrome::invalidate();
+        menu_choose(hwnd, chosen.0 as usize);
     }
 }
 
@@ -509,8 +967,9 @@ fn create_window(title: &str, width: i32, height: i32) -> Result<HWND> {
         let (fw, fh) = chrome_size(None);
         let r = RECT { left: 0, top: 0, right: width + fw, bottom: height + fh };
         let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        let ex = if SEE_THROUGH.load(Relaxed) { WS_EX_NOREDIRECTIONBITMAP } else { WINDOW_EX_STYLE::default() };
         let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
+            ex,
             class,
             PCWSTR(title.as_ptr()),
             STYLE | WS_VISIBLE,
@@ -776,6 +1235,10 @@ pub struct Video {
     /// controls changed. Not the decoder's own sample: it reuses that memory
     /// for later frames, and drawing it again showed static.
     kept: Option<(ID3D11Texture2D, (u32, u32))>,
+    /// See-through window only: what shows the swap chain in it (kept alive).
+    composition: Option<(IDCompositionDevice, IDCompositionTarget, IDCompositionVisual)>,
+    /// The shapes the window is cut to now (`chrome::region`), if it is.
+    region: Option<Vec<[i32; 5]>>,
 }
 
 impl Video {
@@ -829,7 +1292,14 @@ impl Video {
                 processor: None,
                 decoder: None,
                 kept: None,
+                composition: None,
+                region: None,
             };
+            // The phone's shape, unless the settings say `phone_frame=off`
+            // (or, for a test run, NUDGE_MIRROR_SEE_THROUGH=0 or 1).
+            let frame = std::env::var_os("NUDGE_MIRROR_SEE_THROUGH")
+                .map_or_else(|| super::settings::get().phone_frame, |v| v == "1");
+            SEE_THROUGH.store(frame, Relaxed);
             v.decoder = Some(Decoder::new(false, &v.manager)?);
             let (w, h) = fitted(None, 1056, 2304, 0.96);
             v.open_window(title, w, h)?;
@@ -884,7 +1354,15 @@ impl Video {
     /// Converts and scales a decoded frame into `target`, fitted inside `area`.
     /// `top`: the picture goes below this many rows (the bar). Returns
     /// where it went.
-    fn blit(&mut self, texture: &ID3D11Texture2D, index: u32, target: &ID3D11Texture2D, target_size: (u32, u32), top: i32) -> Result<RECT> {
+    fn blit(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        index: u32,
+        target: &ID3D11Texture2D,
+        target_size: (u32, u32),
+        top: i32,
+        margin: i32,
+    ) -> Result<RECT> {
         let info = self.stream_info().ok_or_else(|| Error::new(E_FAIL, "no stream info"))?;
         let (enumerator, vp) = self.processor(info.coded)?;
         unsafe {
@@ -908,14 +1386,19 @@ impl Video {
 
             let src = info.visible;
             let (tw, th) = (target_size.0 as i32, target_size.1 as i32);
+            // See-through: room around the picture for the phone drawn
+            // there, and only the picture written (the rest stays transparent).
+            let see_through = margin > 0;
+            let m = margin;
             let full = RECT { left: 0, top: 0, right: tw, bottom: th };
             // Keep the phone's shape; centre it with black bars.
-            let ah = (th - top).max(1);
+            let (aw, ah) = ((tw - 2 * m).max(1), (th - top - 2 * m).max(1));
             let (sw, sh) = ((src.right - src.left) as f64, (src.bottom - src.top) as f64);
-            let scale = (tw as f64 / sw).min(ah as f64 / sh);
+            let scale = (aw as f64 / sw).min(ah as f64 / sh);
             let (dw, dh) = ((sw * scale).round() as i32, (sh * scale).round() as i32);
-            let (x, y) = ((tw - dw) / 2, top + (ah - dh) / 2);
+            let (x, y) = ((tw - dw) / 2, top + m + (ah - dh) / 2);
             let dest = RECT { left: x, top: y, right: x + dw, bottom: y + dh };
+            let full = if see_through { dest } else { full };
             super::control::set_picture(dest); // the back buffer is the window's client area
 
             let vc = &self.vcontext;
@@ -958,6 +1441,22 @@ impl Video {
         }
     }
 
+    /// DXGI's number for the frame `present` handed over last.
+    pub fn present_count(&self) -> Option<u32> {
+        let (_, swapchain, _) = self.window.as_ref()?;
+        unsafe { swapchain.GetLastPresentCount() }.ok()
+    }
+
+    /// The newest frame the display has shown: its present count, and when
+    /// (performance counter time of that refresh). None until Windows has
+    /// statistics (the first frames, after a resize, while minimized).
+    pub fn displayed(&self) -> Option<(u32, i64)> {
+        let (_, swapchain, _) = self.window.as_ref()?;
+        let mut stats = DXGI_FRAME_STATISTICS::default();
+        unsafe { swapchain.GetFrameStatistics(&mut stats) }.ok()?;
+        (stats.SyncQPCTime != 0).then_some((stats.PresentCount, stats.SyncQPCTime))
+    }
+
     fn open_window(&mut self, title: &str, width: i32, height: i32) -> Result<()> {
         {
             let hwnd = create_window(title, width, height)?;
@@ -983,10 +1482,41 @@ impl Video {
                     .is_ok()
                         && allow.as_bool()
                 });
+                // NUDGE_MIRROR_TEARING=0: wait for the refresh anyway, to
+                // measure what tearing saves. Composition swap chains can't tear.
+                let see_through = SEE_THROUGH.load(Relaxed);
+                let tearing = tearing
+                    && !see_through
+                    && std::env::var_os("NUDGE_MIRROR_TEARING").is_none_or(|v| v != "0");
                 TEARING.store(tearing, Relaxed);
-                log::info!("mirror: frames shown {}", if tearing { "at once (tearing allowed)" } else { "at the next refresh" });
+                log::info!(
+                    "mirror: frames shown {}{}",
+                    if tearing { "at once (tearing allowed)" } else { "at the next refresh" },
+                    if see_through { ", see-through window (DirectComposition)" } else { "" }
+                );
                 let desc = DXGI_SWAP_CHAIN_DESC1 { Flags: swap_flags().0 as u32, ..desc };
-                let sc = factory.CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None)?;
+                let sc = if see_through {
+                    let mut client = RECT::default();
+                    GetClientRect(hwnd, &mut client)?;
+                    let desc = DXGI_SWAP_CHAIN_DESC1 {
+                        Width: (client.right - client.left).max(1) as u32,
+                        Height: (client.bottom - client.top).max(1) as u32,
+                        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                        Scaling: DXGI_SCALING_STRETCH,
+                        ..desc
+                    };
+                    let sc = factory.CreateSwapChainForComposition(&self.device, &desc, None)?;
+                    let dcomp: IDCompositionDevice = DCompositionCreateDevice(&self.device.cast::<IDXGIDevice>()?)?;
+                    let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+                    let visual = dcomp.CreateVisual()?;
+                    visual.SetContent(&sc)?;
+                    target.SetRoot(&visual)?;
+                    dcomp.Commit()?;
+                    self.composition = Some((dcomp, target, visual));
+                    sc
+                } else {
+                    factory.CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None)?
+                };
                 // At most one frame queued; the handle is signalled when it's taken.
                 let sc2: IDXGISwapChain2 = sc.cast()?;
                 sc2.SetMaximumFrameLatency(1)?;
@@ -1082,8 +1612,22 @@ impl Video {
             back.GetDesc(&mut desc);
             let top = super::chrome::height(hwnd);
             let have_picture = picture.is_some() && self.stream_info().is_some();
+            let (margin, bezel) = if see_through() {
+                super::chrome::frame_sizes(hwnd)
+            } else {
+                (0, 0.0)
+            };
+            if SEE_THROUGH.load(Relaxed) {
+                // Transparent everywhere the picture and the bar don't draw.
+                let mut rtv = None;
+                self.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
+                if let Some(rtv) = rtv {
+                    self.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+                }
+            }
+            let mut shown_at = None;
             if let Some((texture, index)) = picture.filter(|_| have_picture) {
-                self.blit(texture, index, &back, (desc.Width, desc.Height), top)?;
+                shown_at = Some(self.blit(texture, index, &back, (desc.Width, desc.Height), top, margin)?);
             }
             let mut title = [0u16; 256];
             let n = GetWindowTextW(hwnd, &mut title).max(0) as usize;
@@ -1093,6 +1637,8 @@ impl Video {
                 active: GetForegroundWindow() == hwnd,
                 maximized: IsZoomed(hwnd).as_bool(),
                 clear: !have_picture,
+                see_through: see_through(),
+                phone: shown_at.filter(|_| margin > 0).map(|r| (r, bezel)),
             };
             let surface: IDXGISurface = back.cast()?;
             if let Err(e) = super::chrome::draw(&self.device.cast()?, &surface, hwnd, &bar) {
@@ -1100,6 +1646,7 @@ impl Video {
             }
             drop(surface);
             drop(back);
+            self.cut_window(hwnd);
             // Interval 0: hand the frame to the compositor now, don't wait for
             // vsync; and never block when it can't take one (minimizing,
             // maximizing): the window's messages would wait too.
@@ -1113,6 +1660,46 @@ impl Video {
 }
 
 impl Video {
+    /// The phone-shaped window is cut to the phone (with a thin ring) and
+    /// the pill (`chrome::region`): clicks anywhere else go to the windows
+    /// behind, and Windows draws no border. Redone only when the shapes
+    /// change; full screen and the bar-style window aren't cut.
+    fn cut_window(&mut self, hwnd: HWND) {
+        use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_OR, SetWindowRgn};
+        let want = if see_through() { super::chrome::region(hwnd) } else { None };
+        if want == self.region {
+            return;
+        }
+        unsafe {
+            match &want {
+                None => {
+                    SetWindowRgn(hwnd, None, true);
+                }
+                Some(shapes) => {
+                    // Region coordinates are the window's, not the client area's.
+                    let mut outer = RECT::default();
+                    let mut origin = POINT::default();
+                    if GetWindowRect(hwnd, &mut outer).is_err() || !ClientToScreen(hwnd, &mut origin).as_bool() {
+                        return;
+                    }
+                    let (ox, oy) = (origin.x - outer.left, origin.y - outer.top);
+                    let all = CreateRectRgn(0, 0, 0, 0);
+                    for &[l, t, r, b, rad] in shapes {
+                        let part = CreateRoundRectRgn(l + ox, t + oy, r + ox + 1, b + oy + 1, 2 * rad, 2 * rad);
+                        CombineRgn(all, all, part, RGN_OR);
+                        let _ = DeleteObject(part);
+                    }
+                    // Windows owns the region from here.
+                    if SetWindowRgn(hwnd, all, false) == 0 {
+                        let _ = DeleteObject(all);
+                        return;
+                    }
+                }
+            }
+        }
+        self.region = want;
+    }
+
     /// Resizes the window to `picture`'s shape. The first time, as big as
     /// fits the screen. After that, a phone turning sideways keeps the
     /// window's longer side, shrunk only if that no longer fits the screen,
@@ -1122,6 +1709,13 @@ impl Video {
         let first = self.fitted_to.is_none();
         self.fitted_to = Some(picture);
         ASPECT.set(Some(picture));
+        // Fitted to the screen ("fit"): fitted again in the new shape.
+        if is_fitted(hwnd)
+            && let Some((before, _)) = UNFIT.get()
+        {
+            fit_screen(hwnd, before);
+            return;
+        }
         unsafe {
             if is_fullscreen() || IsZoomed(hwnd).as_bool() {
                 return;
@@ -1131,18 +1725,33 @@ impl Video {
             if GetClientRect(hwnd, &mut client).is_err() || GetWindowRect(hwnd, &mut outer).is_err() {
                 return;
             }
-            // The picture's part of the window: below the bar.
-            let (cw, ch) = (client.right - client.left, client.bottom - client.top - super::chrome::height(hwnd));
+            // The picture's part of the window: below the bar, inside the
+            // drawn phone.
+            let m = frame_margin(windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd));
+            let (cw, ch) = (
+                client.right - client.left - 2 * m,
+                client.bottom - client.top - super::chrome::height(hwnd) - 2 * m,
+            );
             let (pw, ph) = (picture.0 as f64, picture.1 as f64);
-            let most = fitted(Some(hwnd), picture.0, picture.1, if first { 0.96 } else { 1.0 });
             let (w, h) = if first {
-                most
+                fitted(Some(hwnd), picture.0, picture.1, 0.96)
             } else {
                 let scale = cw.max(ch) as f64 / pw.max(ph);
-                let (w, h) = ((pw * scale) as i32, (ph * scale) as i32);
-                if w > most.0 || h > most.1 { most } else { (w, h) }
+                let (w, h) = ((pw * scale).round() as i32, (ph * scale).round() as i32);
+                // Only the screen limits it, not the picture's own size: the
+                // phone sends a bigger one once it's shown bigger.
+                let area = work_area(Some(hwnd));
+                let (fw, fh) = chrome_size(Some(hwnd));
+                let room = ((area.right - area.left - fw) as f64 / pw).min((area.bottom - area.top - fh) as f64 / ph);
+                if w as f64 > pw * room + 1.0 || h as f64 > ph * room + 1.0 {
+                    ((pw * room) as i32, (ph * room) as i32)
+                } else {
+                    (w, h)
+                }
             };
-            if (w, h) == (cw, ch) {
+            // A pixel or two is the picture's own rounding (encoders want
+            // multiples of 16): following it made the window creep smaller.
+            if !first && (w - cw).abs() <= 3 && (h - ch).abs() <= 3 {
                 return;
             }
             let (fw, fh) = chrome_size(Some(hwnd));
@@ -1153,6 +1762,7 @@ impl Video {
             let mut y = (outer.top + outer.bottom) / 2 - oh / 2;
             x = x.min(area.right - ow).max(area.left);
             y = y.min(area.bottom - oh).max(area.top);
+            log::info!("mirror window: fitted to the picture {}x{}: {x},{y} {ow}x{oh}", picture.0, picture.1);
             let _ = SetWindowPos(hwnd, None, x, y, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }

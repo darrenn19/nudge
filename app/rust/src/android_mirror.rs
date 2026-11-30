@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use jni::JNIEnv;
-use jni::objects::{JByteArray, JClass, JString};
+use jni::objects::{JByteArray, JClass, JIntArray, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jlong};
 use nudge_core::input::{self, ControlStatus, Input};
 use nudge_core::node::MirrorRole;
@@ -333,6 +333,34 @@ pub extern "system" fn Java_io_github_darrenn19_nudge_Core_mirrorAudioStays<'l>(
     }
 }
 
+/// Whether this phone plays media, while the PC plays its sound (`Input::Playing`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_darrenn19_nudge_Core_mirrorPlaying<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: jlong,
+    on: jni::sys::jboolean,
+) {
+    let all = sessions().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = all.get(&(id as u64)) {
+        let _ = s.send_message(input::STREAM, Input::Playing(on != 0).encode());
+    }
+}
+
+/// This phone's volume buttons, while the PC plays its sound (`Input::Volume`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_darrenn19_nudge_Core_mirrorVolume<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: jlong,
+    steps: jni::sys::jint,
+) {
+    let all = sessions().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = all.get(&(id as u64)) {
+        let _ = s.send_message(input::STREAM, Input::Volume(steps.clamp(-100, 100) as i8).encode());
+    }
+}
+
 /// Tell the PC which app is in front (`app` its package, `name` its label):
 /// game controls there are kept per app.
 #[unsafe(no_mangle)]
@@ -348,6 +376,102 @@ pub extern "system" fn Java_io_github_darrenn19_nudge_Core_mirrorApp<'l>(
     let all = sessions().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = all.get(&(id as u64)) {
         let _ = s.send_message(input::STREAM, Input::App { id: app, name }.encode());
+    }
+}
+
+/// Tell the PC the screen's shape as it's turned now (`Input::Screen`):
+/// `shape` is width, height, the four corner radii (top left, top right,
+/// bottom right, bottom left), then each cut-out's left, top, right, bottom,
+/// all in pixels.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_darrenn19_nudge_Core_mirrorScreen<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: jlong,
+    shape: JIntArray<'l>,
+) {
+    let n = env.get_array_length(&shape).unwrap_or(0).max(0) as usize;
+    let mut v = vec![0; n];
+    if n < 6 || env.get_int_array_region(&shape, 0, &mut v).is_err() {
+        return;
+    }
+    let px = |i: usize| v[i].clamp(0, u16::MAX as jint) as u16;
+    let shape = input::ScreenShape {
+        width: px(0),
+        height: px(1),
+        radii: [px(2), px(3), px(4), px(5)],
+        cutouts: (6..n.saturating_sub(3))
+            .step_by(4)
+            .take(input::MAX_CUTOUTS)
+            .map(|i| [px(i), px(i + 1), px(i + 2), px(i + 3)])
+            .collect(),
+    };
+    let all = sessions().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = all.get(&(id as u64)) {
+        let _ = s.send_message(input::STREAM, Input::Screen(shape).encode());
+    }
+}
+
+/// Tell the PC where this phone's side buttons are as its screen is turned
+/// now (`Input::Buttons`): `places` is button, edge, from, to for each.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_darrenn19_nudge_Core_mirrorButtons<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: jlong,
+    places: JIntArray<'l>,
+) {
+    let n = env.get_array_length(&places).unwrap_or(0).max(0) as usize;
+    let mut v = vec![0; n];
+    if env.get_int_array_region(&places, 0, &mut v).is_err() {
+        return;
+    }
+    let all = v
+        .chunks_exact(4)
+        .take(input::MAX_BUTTONS)
+        .filter_map(|c| {
+            let button = match c[0] {
+                1 => input::SideButton::VolumeUp,
+                2 => input::SideButton::VolumeDown,
+                3 => input::SideButton::Power,
+                _ => return None,
+            };
+            let at = |x: jint| x.clamp(0, u16::MAX as jint) as u16;
+            Some(input::ButtonPlace { button, edge: (c[1] & 3) as u8, from: at(c[2]), to: at(c[3]) })
+        })
+        .collect();
+    let sessions = sessions().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = sessions.get(&(id as u64)) {
+        let _ = s.send_message(input::STREAM, Input::Buttons(all).encode());
+    }
+}
+
+/// Tell the PC whether the app in front may be turned (`Input::Rotatable`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_darrenn19_nudge_Core_mirrorRotatable<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: jlong,
+    on: jboolean,
+) {
+    let all = sessions().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = all.get(&(id as u64)) {
+        let _ = s.send_message(input::STREAM, Input::Rotatable(on != 0).encode());
+    }
+}
+
+/// Tell the PC whether this phone is recording its screen now
+/// (`Input::Recording`): its record button follows.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_darrenn19_nudge_Core_mirrorRecording<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: jlong,
+    on: jboolean,
+) {
+    let all = sessions().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = all.get(&(id as u64)) {
+        let _ = s.send_message(input::STREAM, Input::Recording(on != 0).encode());
     }
 }
 

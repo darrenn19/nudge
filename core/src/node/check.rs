@@ -16,10 +16,14 @@ use crate::{Error, Result};
 
 /// Round trips timed per check. Each is a status exchange on a connection
 /// of its own (the same small request devices use to say they're here).
-const SAMPLES: usize = 5;
+/// Enough that one Wi-Fi hiccup can't move the median or the spread much.
+pub const SAMPLES: usize = 15;
 
-/// Between samples, so one Wi-Fi hiccup doesn't hit them all.
-const SAMPLE_GAP: Duration = Duration::from_millis(60);
+/// Between samples. Short, so the phone's Wi-Fi doesn't doze between them
+/// (power save adds 50-200 ms to the first packet after a pause, which a
+/// running mirror session or transfer never sees); the samples still
+/// span ~0.5 s, so one hiccup can't hit them all.
+const SAMPLE_GAP: Duration = Duration::from_millis(15);
 
 /// What [`Node::check_link`] found.
 #[derive(Debug, Clone)]
@@ -44,9 +48,11 @@ impl LinkCheck {
         self.round_trips[self.round_trips.len() / 2]
     }
 
-    /// How much the round trip wanders: slowest minus fastest.
+    /// How much the round trip wanders: the 90th percentile minus the
+    /// 10th, so a single outlier doesn't decide it.
     pub fn jitter(&self) -> Duration {
-        self.round_trips[self.round_trips.len() - 1] - self.round_trips[0]
+        let n = self.round_trips.len();
+        self.round_trips[(n * 9 / 10).min(n - 1)] - self.round_trips[n / 10]
     }
 }
 
@@ -59,11 +65,14 @@ impl Node {
             return Err(Error::Unreachable);
         }
         // The first connection finds the best address that answers; the
-        // rest go straight there.
+        // rest go straight there. Its round trip isn't counted: it wakes
+        // the other device's radio (and ours) from power save, which
+        // made each check's numbers jump.
         let first = connect_any(&shared.tls, &shared.addrs_of(peer), *peer).await?;
         let addr = first.get_ref().0.peer_addr().map_err(Error::Io)?;
-        let mut round_trips = vec![shared.timed_status(first, *peer).await?];
-        for _ in 1..SAMPLES {
+        let warm_up = shared.timed_status(first, *peer).await?;
+        let mut round_trips = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
             tokio::time::sleep(SAMPLE_GAP).await;
             let Ok(stream) = connect_one(shared.tls.clone(), addr, *peer).await else {
                 continue;
@@ -71,6 +80,9 @@ impl Node {
             if let Ok(rtt) = shared.timed_status(stream, *peer).await {
                 round_trips.push(rtt);
             }
+        }
+        if round_trips.is_empty() {
+            round_trips.push(warm_up);
         }
         round_trips.sort();
 

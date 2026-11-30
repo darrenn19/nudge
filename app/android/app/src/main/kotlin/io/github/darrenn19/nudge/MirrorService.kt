@@ -128,7 +128,12 @@ class MirrorService : Service() {
 
         /** RECORD_AUDIO was just granted ([AudioPermissionActivity]). */
         fun audioAllowed() {
-            running?.let { s -> s.main.post { s.updateAudio() } }
+            running?.let { s ->
+                s.main.post {
+                    PhoneSound.forgetStuck()
+                    s.updateAudio()
+                }
+            }
         }
     }
 
@@ -151,6 +156,9 @@ class MirrorService : Service() {
     /** The PC wants this phone's sound ([AudioCapture]); main thread. */
     private var audioWanted = false
     private var audio: AudioCapture? = null
+
+    /** A recording is running and wants the sound too (captured, not muted); main thread. */
+    private var recordSound = false
 
     /** The PC is in game mode: a smaller picture ([GAME_MAX_SIDE]). */
     @Volatile
@@ -247,7 +255,7 @@ class MirrorService : Service() {
     /**
      * Android stopped the capture: the user, from the system, or (Android
      * 16+) the phone locking. Locked, the session stays (the core pauses it,
-     * and ends it after 3 minutes); on unlock the user is asked to share
+     * and ends it after 1 minute); on unlock the user is asked to share
      * again, as Android requires for every capture.
      */
     @Volatile
@@ -349,16 +357,22 @@ class MirrorService : Service() {
         }
     }
 
-    /** The PC's name, once the session started. */
+    /** The PC's name and ID, once the session started. */
     private var deviceName: String? = null
+    private var deviceId: String? = null
 
     private fun started(id: Long, device: String) {
         session = id
         Log.i(TAG, "mirroring: session $id with $device")
         // A fresh keyframe, for the decoder on the other side.
         requestKeyframe()
+        main.post {
+            toldShape = null // a new session: tell it
+            tellShape()
+        }
         val name = deviceName(device)
         deviceName = name
+        deviceId = device
         main.post {
             if (stopping) return@post
             Notifications.notify(this, NOTIFICATION_ID, Notifications.sharing(this, name))
@@ -366,7 +380,9 @@ class MirrorService : Service() {
                 main.post {
                     if (!stopping) Notifications.notify(this, NOTIFICATION_ID, Notifications.sharing(this, name, controlled))
                 }
-            }, onGame = ::setGame, onAudio = ::setAudio, onView = ::setView).also { it.start() }
+            }, onGame = ::setGame, onAudio = ::setAudio, onView = ::setView,
+                onRotate = { main.post { rotate() } }, onCapture = { kind -> main.post { capture(kind) } },
+                onFixed = ::setFrontFixed).also { it.start() }
         }
     }
 
@@ -384,9 +400,10 @@ class MirrorService : Service() {
         if (d.rotation == Surface.ROTATION_90 || d.rotation == Surface.ROTATION_270) {
             sw = sh.also { sh = sw }
         }
-        // No more than the PC shows (rounded up a little, at least a sharp 720).
-        var most = if (game) GAME_MAX_SIDE else MAX_SIDE
-        if (viewLong > 0) most = minOf(most, maxOf(720, (viewLong + 63) / 64 * 64))
+        // No more than the PC shows (rounded up a little, at least a sharp
+        // 720); recording: the whole screen, for the file.
+        var most = if (game && recorder == null) GAME_MAX_SIDE else MAX_SIDE
+        if (viewLong > 0 && recorder == null) most = minOf(most, maxOf(720, (viewLong + 63) / 64 * 64))
         val scale = minOf(1.0, most.toDouble() / maxOf(sw, sh))
         return (sw * scale).toInt() / 8 * 8 to (sh * scale).toInt() / 8 * 8
     }
@@ -472,6 +489,7 @@ class MirrorService : Service() {
         size = captureSize()
         val (w, h) = size
         val (c, refresh, surface) = startEncoder(w, h)
+        encoderSurface = surface
         codec = c
         encoder = c to refresh
         display = mp.createVirtualDisplay(
@@ -509,8 +527,308 @@ class MirrorService : Service() {
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
         override fun onDisplayChanged(displayId: Int) {
-            if (displayId == Display.DEFAULT_DISPLAY) refit("turned")
+            if (displayId == Display.DEFAULT_DISPLAY) {
+                refit("turned")
+                tellShape()
+            }
         }
+    }
+
+    /** An encoder being replaced ([refit]): its frames aren't sent. */
+    @Volatile
+    private var retiring: MediaCodec? = null
+
+    /** The encoder's input: where the capture goes when it isn't taking a screenshot. */
+    @Volatile
+    private var encoderSurface: android.view.Surface? = null
+
+    /**
+     * Holds the screen in the orientation the PC's rotate button chose: an
+     * invisible overlay asking for it (Nudge may draw over other apps).
+     * Removed when the user turns the phone itself ([turnWatch]) or the
+     * session ends, so the phone turns freely again.
+     */
+    private var orientationHold: android.view.View? = null
+
+    /** The orientation the PC's rotate button chose for the app in front (`ActivityInfo.SCREEN_ORIENTATION_*`); null: none. */
+    private var wantedOrientation: Int? = null
+
+    /**
+     * The app in front keeps one orientation (a game, the home screen): the
+     * rotate button doesn't apply to it, and the hold is let go so the phone
+     * turns its way. Unknown (control off): treated as free.
+     */
+    private var frontFixed = false
+
+    /** Auto-rotate takes over from the rotate button when the user turns the phone. */
+    private val turnWatch by lazy { TurnWatch(this) { userTurned() } }
+
+    private fun userTurned() {
+        if (stopping || orientationHold == null) return
+        val auto = android.provider.Settings.System.getInt(contentResolver, android.provider.Settings.System.ACCELEROMETER_ROTATION, 0) == 1
+        if (!auto) return // turning the phone does nothing: the button's choice stays
+        Log.i(TAG, "mirroring: the phone was turned; auto-rotate takes over")
+        wantedOrientation = null
+        applyOrientation()
+    }
+
+    /** The screen's orientation now, exactly (upside-down ones too). */
+    private fun currentOrientation(): Int? {
+        val d = getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY) ?: return null
+        return when (d.rotation) {
+            Surface.ROTATION_90 -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            Surface.ROTATION_270 -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+            Surface.ROTATION_180 -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+            else -> android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+    }
+
+    /** The PC's rotate button: the other orientation, held while apps allow it. On the main thread. */
+    private fun rotate() {
+        if (stopping) return
+        if (frontFixed) {
+            Log.i(TAG, "mirroring: the app in front keeps its orientation; not turned")
+            return
+        }
+        if (!android.provider.Settings.canDrawOverlays(this)) {
+            Log.i(TAG, "mirroring: can't turn the screen (Nudge may not draw over other apps)")
+            return
+        }
+        val d = getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY) ?: return
+        val before = d.rotation
+        val sideways = d.rotation == Surface.ROTATION_90 || d.rotation == Surface.ROTATION_270
+        wantedOrientation = if (sideways) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        Log.i(TAG, "mirroring: turned to ${if (sideways) "portrait" else "landscape"} by the PC")
+        applyOrientation()
+        // Turned 90 degrees counterclockwise the phone's angle is 270.
+        turnWatch.pressed((4 - before) % 4)
+    }
+
+    /**
+     * From [ControlService]: another app came to the front (or the one in
+     * front changed whether it keeps one orientation). The rotate button's
+     * choice was for the app it was pressed in: let go, so this app opens
+     * as the screen is now (or in its own orientation, if it keeps one).
+     */
+    private fun setFrontFixed(fixed: Boolean) {
+        main.post {
+            if (stopping) return@post
+            val changed = fixed != frontFixed
+            frontFixed = fixed
+            // Turned with the button before: this app keeps the screen as
+            // it is now (letting go could snap it to the phone's sensor).
+            // Never turned: Android decides, as usual.
+            wantedOrientation = if (!fixed && orientationHold != null) currentOrientation() else null
+            applyOrientation()
+            if (changed && session >= 0) Core.mirrorRotatable(session, !fixed)
+        }
+    }
+
+    /**
+     * Holds the chosen orientation while the app in front may turn; lets go
+     * otherwise (and with nothing chosen), so the app's own orientation
+     * wins at once.
+     */
+    private fun applyOrientation() {
+        val want = wantedOrientation.takeIf { !frontFixed }
+        val wm = getSystemService(android.view.WindowManager::class.java)
+        if (want == null) {
+            releaseOrientation()
+            return
+        }
+        val params = android.view.WindowManager.LayoutParams(
+            0, 0,
+            android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            android.graphics.PixelFormat.TRANSLUCENT,
+        ).apply { screenOrientation = want }
+        runCatching {
+            val v = orientationHold
+            if (v == null) {
+                orientationHold = android.view.View(this).also { wm.addView(it, params) }
+            } else {
+                wm.updateViewLayout(v, params)
+            }
+        }.onFailure { Log.w(TAG, "mirroring: couldn't turn the screen", it) }
+    }
+
+    private fun releaseOrientation() {
+        val v = orientationHold ?: return
+        orientationHold = null
+        turnWatch.stop()
+        runCatching { getSystemService(android.view.WindowManager::class.java).removeView(v) }
+    }
+
+    /** The PC's capture buttons: 1 screenshot, 2 start recording, 3 stop. On the main thread. */
+    private fun capture(kind: Int) {
+        if (stopping) return
+        when (kind) {
+            1 -> screenshot()
+            2 -> startRecording()
+            3 -> stopRecording()
+        }
+    }
+
+    /** Taking a screenshot: the capture goes to it for a moment. */
+    private var shooting = false
+
+    /**
+     * A full-size screenshot: the capture is pointed at an image reader at
+     * the screen's own size for one frame, then back at the encoder (the
+     * picture on the PC pauses for that moment). Kept and sent to the PC.
+     */
+    private fun screenshot() {
+        val d = display ?: return
+        if (shooting) return
+        val screen = getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY) ?: return
+        val real = android.graphics.Point()
+        @Suppress("DEPRECATION")
+        screen.getRealSize(real)
+        val dpi = resources.displayMetrics.densityDpi
+        val reader = android.media.ImageReader.newInstance(real.x, real.y, android.graphics.PixelFormat.RGBA_8888, 2)
+        shooting = true
+        var done = false
+        val back = {
+            shooting = false
+            runCatching {
+                d.resize(size.first, size.second, dpi)
+                d.surface = encoderSurface
+            }
+            requestKeyframe()
+            main.postDelayed({ runCatching { reader.close() } }, 500)
+        }
+        reader.setOnImageAvailableListener({ r ->
+            if (done) return@setOnImageAvailableListener
+            val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+            done = true
+            val bitmap = runCatching { MirrorCapture.bitmap(image) }.getOrNull()
+            image.close()
+            back()
+            if (bitmap == null) {
+                Log.w(TAG, "mirror capture: couldn't read the screenshot")
+                return@setOnImageAvailableListener
+            }
+            val device = deviceId
+            thread(name = "nudge-screenshot") { MirrorCapture.saveScreenshot(applicationContext, bitmap, device) }
+        }, main)
+        // A screen that doesn't change may draw nothing new: give up then.
+        main.postDelayed({
+            if (!done) {
+                done = true
+                back()
+                Log.w(TAG, "mirror capture: no picture for the screenshot")
+            }
+        }, 1500)
+        runCatching {
+            d.resize(real.x, real.y, dpi)
+            d.surface = reader.surface
+        }.onFailure {
+            done = true
+            back()
+            Log.w(TAG, "mirror capture: couldn't take the screenshot", it)
+        }
+    }
+
+    /** Recording now: the encoder's frames also go into it. */
+    @Volatile
+    private var recorder: MirrorCapture.Recorder? = null
+
+    private fun startRecording() {
+        if (recorder != null) return
+        // The sound first, so the file knows from the start whether it has a sound track.
+        recordSound = true
+        updateAudio()
+        val r = runCatching { MirrorCapture.Recorder(applicationContext, deviceId, withAudio = audio != null) }
+            .onFailure { Log.w(TAG, "mirror capture: couldn't start recording", it) }
+            .getOrNull()
+        if (r == null) {
+            recordSound = false
+            updateAudio()
+            if (session >= 0) Core.mirrorRecording(session, false)
+            return
+        }
+        recorder = r
+        Log.i(TAG, "mirror capture: recording${if (audio != null) " with sound" else ", no sound"}")
+        // The whole screen for the file (a new encoder starts with a keyframe).
+        val was = size
+        refit("recording")
+        if (size == was) requestKeyframe()
+        if (session >= 0) Core.mirrorRecording(session, true)
+    }
+
+    private fun stopRecording() {
+        val r = recorder ?: return
+        recorder = null
+        thread(name = "nudge-recording") { r.finish() }
+        recordSound = false
+        updateAudio()
+        refit("recording stopped")
+        if (session >= 0 && !stopping) Core.mirrorRecording(session, false)
+    }
+
+    /** The encoder changed mid-recording (the screen turned): this part ends, the next begins. */
+    private fun nextRecordingPart(done: MirrorCapture.Recorder) {
+        if (recorder !== done) return
+        recorder = runCatching { MirrorCapture.Recorder(applicationContext, deviceId, withAudio = audio != null) }.getOrNull()
+        thread(name = "nudge-recording") { done.finish() }
+        if (recorder == null) {
+            recordSound = false
+            updateAudio()
+            if (session >= 0) Core.mirrorRecording(session, false)
+        }
+    }
+
+    /** What the PC was last told about the screen's shape ([Core.mirrorScreen]). */
+    private var toldShape: List<Int>? = null
+
+    /**
+     * Tells the PC the screen's shape as it's turned now: size, rounded
+     * corners (Android 12+) and camera cut-outs, in the screen's pixels.
+     * The PC draws the phone around the picture.
+     */
+    private fun tellShape() {
+        val id = session
+        if (id < 0 || stopping) return
+        val d = getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY) ?: return
+        val shape = runCatching {
+            val size = android.graphics.Point()
+            @Suppress("DEPRECATION")
+            d.getRealSize(size)
+            val radii = if (Build.VERSION.SDK_INT >= 31) {
+                listOf(
+                    android.view.RoundedCorner.POSITION_TOP_LEFT,
+                    android.view.RoundedCorner.POSITION_TOP_RIGHT,
+                    android.view.RoundedCorner.POSITION_BOTTOM_RIGHT,
+                    android.view.RoundedCorner.POSITION_BOTTOM_LEFT,
+                ).map { d.getRoundedCorner(it)?.radius ?: 0 }
+            } else {
+                listOf(0, 0, 0, 0)
+            }
+            // The rectangles reach the screen's edge (the area the hole blocks);
+            // with one cut-out, its outline (Android 12+) is the hole itself.
+            val rects = d.cutout?.boundingRects.orEmpty()
+            val path = if (Build.VERSION.SDK_INT >= 31 && rects.size == 1) d.cutout?.cutoutPath else null
+            val holes = if (path != null) {
+                val b = android.graphics.RectF()
+                @Suppress("DEPRECATION")
+                path.computeBounds(b, true)
+                listOf(android.graphics.Rect(b.left.toInt(), b.top.toInt(), b.right.toInt(), b.bottom.toInt()))
+            } else {
+                rects
+            }
+            val cutouts = holes.filter { !it.isEmpty }.flatMap { listOf(it.left, it.top, it.right, it.bottom) }
+            listOf(size.x, size.y) + radii + cutouts
+        }.getOrNull() ?: return
+        if (shape == toldShape) return
+        toldShape = shape
+        Core.mirrorScreen(id, shape.toIntArray())
+        // The side buttons, turned the same way.
+        val buttons = SideButtons.places(this, d.rotation)
+        Core.mirrorButtons(id, buttons)
+        Log.i(TAG, "mirroring: screen shape $shape, buttons ${buttons.toList()}")
     }
 
     /** The PC wants this phone's sound (true), or for it to stay on the phone. */
@@ -518,6 +836,7 @@ class MirrorService : Service() {
         main.post {
             if (stopping) return@post
             audioWanted = on
+            PhoneSound.forgetStuck()
             updateAudio()
         }
     }
@@ -526,18 +845,26 @@ class MirrorService : Service() {
     private var saidStays = ""
 
     /**
-     * Where the sound goes, when the PC asks and when headphones come or
-     * go: to the PC (captured, the speaker silent meanwhile: [PhoneSound]),
-     * or, while it plays on headphones, it stays on them and the PC is told
-     * why it hears nothing. Main thread.
+     * Where the sound goes: to the PC when it asks (captured, this phone
+     * silent meanwhile, headphones or not: [PhoneSound]). Only if it can't
+     * be moved off Bluetooth headphones does it stay on them, and the PC is
+     * told why it hears nothing. Main thread.
      */
     private fun updateAudio() {
         if (stopping) return
-        val headphones = if (audioWanted) PhoneSound.headphones(this) else null
-        if (audioWanted && headphones == null) startAudioCapture() else stopAudioCapture()
+        // Locked: the capture is gone for now; the phone stays silent meanwhile.
+        if (waiting) return
+        val stuck = if (audioWanted) PhoneSound.stuckOn else null
+        val toPc = audioWanted && stuck == null
+        // A recording captures the sound wherever it plays (headphones too), without muting it.
+        if (toPc || recordSound) startAudioCapture() else stopAudioCapture()
         PhoneSound.onChange = if (audioWanted) ({ updateAudio() }) else null
-        PhoneSound.setQuiet(this, audio != null)
-        val stays = headphones.orEmpty()
+        PhoneSound.onVolume = { by -> if (session >= 0) Core.mirrorVolume(session, by) }
+        PhoneSound.setQuiet(this, audio != null && toPc)
+        // Sound goes out only once this phone has let go of the headphones.
+        audio?.toPc = toPc && PhoneSound.ready
+        askToMove()
+        val stays = stuck.orEmpty()
         if (session >= 0 && stays != saidStays) {
             saidStays = stays
             Core.mirrorAudioStays(session, stays)
@@ -554,8 +881,11 @@ class MirrorService : Service() {
         val mp = projection ?: return
         if (audio != null || session < 0) return
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            Log.i(TAG, "mirror audio: the PC wants it; asking for permission")
-            Notifications.notify(this, Notifications.AUDIO_SETUP_ID, Notifications.audioSetup(this, deviceName))
+            Log.i(TAG, "mirror audio: wanted (${if (audioWanted) "the PC" else "a recording"}); asking for permission")
+            Notifications.notify(
+                this, Notifications.AUDIO_SETUP_ID,
+                Notifications.audioSetup(this, deviceName, forRecording = !audioWanted),
+            )
             return
         }
         // Capturing sound from the background needs the microphone type too (Android 14+).
@@ -570,8 +900,23 @@ class MirrorService : Service() {
             }
         }
         val capture = AudioCapture(mp, session)
+        capture.toPc = false // updateAudio says
+        capture.onPcm = { pcm, n -> recorder?.audio(pcm, n) }
         if (!capture.start()) return
         audio = capture
+    }
+
+    private var askedToMove = false
+
+    /** Moving the sound off Bluetooth headphones needs "nearby devices": asked once a session, when it's needed. */
+    private fun askToMove() {
+        if (!audioWanted || askedToMove || PhoneSound.mayMove(this) || !PhoneSound.onBluetooth(this)) return
+        askedToMove = true
+        if (android.provider.Settings.canDrawOverlays(this)) {
+            runCatching { startActivity(AudioPermissionActivity.intent(this)) }
+        } else {
+            Notifications.notify(this, Notifications.AUDIO_SETUP_ID, Notifications.audioSetup(this, deviceName))
+        }
     }
 
     private fun stopAudioCapture() {
@@ -614,12 +959,16 @@ class MirrorService : Service() {
         if (now == size) return
         size = now
         val old = codec
+        // Its last frames show the new shape squeezed into the old one: not
+        // sent; the PC keeps the last good picture until the new one comes.
+        retiring = old
         try {
             val (c, refresh, surface) = startEncoder(now.first, now.second)
             codec = c
             encoder = c to refresh
+            encoderSurface = surface
             display?.resize(now.first, now.second, resources.displayMetrics.densityDpi)
-            display?.surface = surface
+            if (!shooting) display?.surface = surface
             Log.i(TAG, "mirroring: $why, now ${now.first}x${now.second}")
         } catch (e: Exception) {
             Log.w(TAG, "mirroring: couldn't change the picture ($why)", e)
@@ -724,8 +1073,12 @@ class MirrorService : Service() {
                 csd = bytes // SPS/PPS: sent in front of every keyframe
                 continue
             }
-            if (id < 0) continue // no session yet
             val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+            // Recording: the same frames into the file (a new encoder ends a part).
+            val rec = recorder
+            if (rec != null && !rec.write(c, bytes, info, key)) main.post { nextRecordingPart(rec) }
+            if (id < 0) continue // no session yet
+            if (c === retiring) continue // replaced (see refit)
             val payload = if (key && csd != null) csd + bytes else bytes
             // For surface input, the timestamp is when the compositor made the frame.
             val ageUs = System.nanoTime() / 1000 - info.presentationTimeUs
@@ -773,7 +1126,12 @@ class MirrorService : Service() {
         }
         control?.stop()
         stopAudioCapture()
+        // A recording in progress is kept (and sent); the screen turns freely again.
+        recorder?.let { r -> recorder = null; thread(name = "nudge-recording") { r.finish() } }
+        releaseOrientation()
         PhoneSound.onChange = null
+        PhoneSound.onVolume = null
+        PhoneSound.forgetStuck()
         PhoneSound.setQuiet(this, false)
         unlockWatch?.let { runCatching { unregisterReceiver(it) } }
         unlockWatch = null

@@ -150,9 +150,31 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         seconds: u64,
         /// Sending: a keyframe (8× the size of others) every N frames, plus
-        /// whenever the receiver asks for one.
-        #[arg(long, default_value_t = 600)]
+        /// whenever one is needed. 0: only then (as the phone does, healing
+        /// losses with intra-refresh instead).
+        #[arg(long, default_value_t = 0)]
         keyframe_every: u32,
+        /// Sending: a fixed bitrate instead of following the network (the
+        /// phone follows it, `RateControl`).
+        #[arg(long)]
+        fixed_rate: bool,
+        /// A simulated network on what this side receives (both sides when
+        /// both run here): good, medium, poor, bad, or key=value changes
+        /// (`poor,loss=5`; keys: loss, burst, delay, jitter, rate, queue,
+        /// stall-every, stall, seed). `all`: every profile in turn, then a
+        /// table (both sides here only).
+        #[arg(long)]
+        net: Option<String>,
+        /// Don't mark packets for Wi-Fi's video queue (QoS), to compare.
+        #[arg(long)]
+        no_qos: bool,
+        /// Use only Wi-Fi between the devices (when a cable is plugged in too).
+        #[arg(long)]
+        wifi_only: bool,
+        /// Swap roles: the listening side sends and the connecting side
+        /// receives (a PC behind a firewall can then still receive).
+        #[arg(long)]
+        reverse: bool,
         /// Sending: pacing cap, Mbit/s (0 = off).
         #[arg(long, default_value_t = 200)]
         pace: u32,
@@ -217,6 +239,11 @@ async fn main() -> Result<()> {
             fps,
             seconds,
             keyframe_every,
+            fixed_rate,
+            net,
+            no_qos,
+            wifi_only,
+            reverse,
             pace,
             drop,
         } => {
@@ -225,12 +252,16 @@ async fn main() -> Result<()> {
                 fps,
                 seconds,
                 keyframe_every,
+                follow_network: !fixed_rate,
             };
             let config = realtime::Config {
                 pace_mbps: pace,
                 drop_percent: drop,
+                netsim: None,
+                qos: !no_qos,
+                only_paths: wifi_only.then(|| vec![nudge_core::link::LinkKind::Wifi]),
             };
-            mirror::bench(&identity_dir, listen, to, port, send, config).await
+            mirror::bench(&identity_dir, listen, to, port, send, config, net.as_deref(), reverse).await
         }
     }
 }

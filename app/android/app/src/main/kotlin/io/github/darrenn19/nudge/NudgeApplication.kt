@@ -15,6 +15,7 @@ class NudgeApplication : Application() {
         Notifications.createChannels(this)
         // Copies left by the last run; nothing can be sending them now.
         SharedFiles.clearCopies(this)
+        PhoneSound.recover(this)
         Background.start(this)
         NudgeService.start(this)
         // Off the main thread: it reads the identity and checks folders.

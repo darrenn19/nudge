@@ -24,13 +24,16 @@
 
 mod crypto;
 mod frames;
+mod netsim;
 mod paths;
+pub mod qos;
 mod rate;
 mod session;
 mod wire;
 
 pub use crypto::OVERHEAD;
 pub use frames::{Frame, MAX_FRAGMENT, OutFrame, ReceiveStats, SendStats};
+pub use netsim::{Impairment, NetSimStats};
 pub use paths::PathInfo;
 pub use rate::{RateChange, RateControl};
 pub use session::{Config, Control, Event, Handle, Session, Stats};

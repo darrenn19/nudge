@@ -5,13 +5,15 @@
      app is in front, for its per-game controls. Taps and toasts only to
      notice a copy (a tap on "Copy", a "Copied" toast) for instant clipboard
      (CopyHint.kt). No delay before events: a copy is read the moment it
-     happens. -->
+     happens. Volume keys only while the PC plays this phone's sound
+     (they turn the PC up and down then). -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:description="@string/control_description"
     android:accessibilityEventTypes="typeWindowStateChanged|typeViewClicked|typeNotificationStateChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagDefault|flagInputMethodEditor|flagRetrieveInteractiveWindows"
     android:canPerformGestures="true"
+    android:canRequestFilterKeyEvents="true"
     android:canRetrieveWindowContent="true"
     android:notificationTimeout="0"
     android:isAccessibilityTool="false" />

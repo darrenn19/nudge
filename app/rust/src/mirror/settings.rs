@@ -1,12 +1,12 @@
 //! The mirror window's settings (its "..." menu), kept between sessions in
 //! `%APPDATA%\Nudge\mirror-window.txt`, one `name=on|off` per line: game
-//! mode, full screen, keep on top, where the phone's sound plays, and whether
-//! game controls show while playing. Saved
+//! mode, full screen, keep on top, where the phone's sound plays, whether
+//! game controls show while playing, and the phone frame. Saved
 //! as soon as one changes; applied when a mirror window opens.
 
 use std::sync::Mutex;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Settings {
     pub game: bool,
     pub fullscreen: bool,
@@ -15,6 +15,16 @@ pub(super) struct Settings {
     pub audio: bool,
     /// Game mode's controls aren't drawn over the picture while playing.
     pub hide_keys: bool,
+    /// The window is the phone: see-through, the phone drawn around the
+    /// picture (`video::SEE_THROUGH`). Read when a window opens. On unless
+    /// the file says `phone_frame=off`.
+    pub phone_frame: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { game: false, fullscreen: false, on_top: false, audio: false, hide_keys: false, phone_frame: true }
+    }
 }
 
 static CURRENT: Mutex<Option<Settings>> = Mutex::new(None);
@@ -40,6 +50,7 @@ fn load() -> Settings {
             "on_top" => s.on_top = on,
             "audio" => s.audio = on,
             "hide_keys" => s.hide_keys = on,
+            "phone_frame" => s.phone_frame = on,
             _ => {}
         }
     }
@@ -58,11 +69,13 @@ pub(super) fn change(f: impl FnOnce(&mut Settings)) {
     f(s);
     let on = |b: bool| if b { "on" } else { "off" };
     let text = format!(
-        "game={}\nfullscreen={}\non_top={}\naudio={}\n",
+        "game={}\nfullscreen={}\non_top={}\naudio={}\nhide_keys={}\nphone_frame={}\n",
         on(s.game),
         on(s.fullscreen),
         on(s.on_top),
-        on(s.audio)
+        on(s.audio),
+        on(s.hide_keys),
+        on(s.phone_frame)
     );
     let Some(dir) = dir() else { return };
     let _ = std::fs::create_dir_all(&dir);

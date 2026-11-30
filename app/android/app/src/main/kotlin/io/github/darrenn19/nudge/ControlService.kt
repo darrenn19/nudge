@@ -47,6 +47,20 @@ class ControlService : AccessibilityService() {
     companion object {
         private const val TAG = "Nudge"
 
+        /** Screen orientations that don't turn with the phone (`ActivityInfo.SCREEN_ORIENTATION_*`). */
+        private val FIXED_ORIENTATIONS = setOf(
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_NOSENSOR,
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT,
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE,
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT,
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE,
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT,
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LOCKED,
+        )
+
         /** Connected and ready, or null (switched off in Settings). */
         @Volatile
         var instance: ControlService? = null
@@ -82,7 +96,20 @@ class ControlService : AccessibilityService() {
          * Touchpad swipes move the phone's finger this much farther than the
          * fingers moved on the pad: exactly 1:1 felt slow on a phone screen.
          */
-        private const val SWIPE_GAIN = 1.2f
+        private const val SWIPE_GAIN = 1.5f
+
+        /** A touchpad swipe's finger goes down once the fingers moved this far, mm (less is them settling). */
+        private const val SWIPE_START_MM = 0.25f
+
+        /**
+         * A touchpad swipe's stretches, ms. Android only tells the app about
+         * a stretch's end, so its length is pure delay: the touchpad already
+         * spaces the movement out evenly (a report every 8 ms). Longer only
+         * when several reports came at once (a Wi-Fi pause).
+         */
+        private const val SWIPE_SEGMENT_MS = 1L
+        private const val SWIPE_CATCH_UP_MS = 4L
+
 
 
         /**
@@ -141,6 +168,7 @@ class ControlService : AccessibilityService() {
         handler = Handler(t.looper)
         instance = this
         Log.i(TAG, "control: on")
+        catchVolumeKeys(PhoneSound.active)
         if (watching) refreshFrontApp()
         // Copies are noticed here from now on: the log reader (and its
         // question) isn't needed.
@@ -184,7 +212,78 @@ class ControlService : AccessibilityService() {
         if (watching && event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             findFrontApp()?.let { frontApp = it }
         }
+        // Kept up to date even before mirroring starts, so it's known then.
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            checkFront(event.packageName?.toString(), event.className?.toString())
+        }
     }
+
+    /** The app in front, as last judged by [checkFront]. */
+    private var frontPackage: String? = null
+
+    /**
+     * Which app is in front and whether it keeps one orientation, from a
+     * window event ([pkg]/[cls]: the screen it names, if any) or a check
+     * now and then (both null: some games' events never come). Tells
+     * [onFrontFixed] when the app or its orientation changes. Main thread.
+     */
+    fun checkFront(pkg: String? = null, cls: String? = null) {
+        val front = findFrontApp()?.id ?: pkg?.takeIf { it != packageName } ?: return
+        // The screen the event names, if it's the front app's; else (a
+        // game drawing natively, a popup) the app's main screen.
+        var fixed = if (pkg == front && cls != null) orientationFixed(pkg, cls) else null
+        var what = "$pkg/$cls"
+        if (fixed == null) {
+            fixed = mainOrientationFixed(front)
+            what = "$front (its main screen)"
+        }
+        val isFixed = fixed ?: false // unknown: as if it turns
+        if (front == frontPackage && isFixed == frontFixed) return
+        val newApp = front != frontPackage
+        frontPackage = front
+        frontFixed = isFixed
+        Log.i(TAG, "control: ${if (newApp) "new app" else "app"} in front, ${if (isFixed) "fixed" else "free"} orientation: $what")
+        onFrontFixed?.invoke(isFixed)
+    }
+
+    /** [orientationFixed] for [pkg]'s main screen (the one its icon opens). */
+    private fun mainOrientationFixed(pkg: String): Boolean? {
+        if (pkg == homePackage) return true
+        val main = packageManager.getLaunchIntentForPackage(pkg)?.component ?: return null
+        return orientationFixed(main.packageName, main.className)
+    }
+
+    /**
+     * Whether the screen in front keeps one orientation: true (portrait or
+     * landscape only), false (it turns), null if [cls] isn't one of [pkg]'s
+     * screens (a dialog, a popup: the screen under it still counts). From
+     * what the screen declares; the home screen counts as upright (One UI
+     * asks for that at run time).
+     */
+    private fun orientationFixed(pkg: String, cls: String): Boolean? {
+        if (pkg == homePackage) return true
+        fun info(c: String) = runCatching {
+            packageManager.getActivityInfo(android.content.ComponentName(pkg, c), 0)
+        }.getOrNull()
+        var info = info(cls) ?: return null
+        // An alias (a launcher icon's, often): the screen it stands for.
+        info.targetActivity?.let { target -> info(target)?.let { info = it } }
+        return info.screenOrientation in FIXED_ORIENTATIONS
+    }
+
+    private val homePackage: String? by lazy {
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        packageManager.resolveActivity(home, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
+    }
+
+    /** The screen in front keeps one orientation; null until known (see [orientationFixed]). */
+    @Volatile
+    var frontFixed: Boolean? = null
+        private set
+
+    /** Told (main thread) when the app in front changes, or whether it keeps one orientation. */
+    @Volatile
+    var onFrontFixed: ((Boolean) -> Unit)? = null
 
     fun refreshFrontApp() {
         android.os.Handler(mainLooper).post { findFrontApp()?.let { frontApp = it } }
@@ -214,6 +313,30 @@ class ControlService : AccessibilityService() {
     }
 
     override fun onInterrupt() {}
+
+    /**
+     * While the PC plays this phone's sound, the volume buttons are the
+     * PC's. Keys come here only meanwhile: the filter is off otherwise.
+     */
+    fun catchVolumeKeys(on: Boolean) {
+        runCatching {
+            val info = serviceInfo ?: return
+            val filter = android.accessibilityservice.AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+            info.flags = if (on) info.flags or filter else info.flags and filter.inv()
+            serviceInfo = info
+        }.onFailure { Log.w(TAG, "control: volume keys", it) }
+    }
+
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        val by = when (event.keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP -> 1
+            KeyEvent.KEYCODE_VOLUME_DOWN -> -1
+            else -> return false
+        }
+        if (!PhoneSound.active) return false
+        if (event.action == KeyEvent.ACTION_DOWN) PhoneSound.step(by)
+        return true
+    }
 
     // ---- Input from the PC (any thread) ----
 
@@ -456,19 +579,28 @@ class ControlService : AccessibilityService() {
             if (scrolling && panning) scrolled(PAN_IDLE_MS)
             return
         }
-        if (!scrolling) measure()
+        var mx = dxMm
+        var my = dyMm
+        if (!(scrolling && panning)) {
+            // Not down yet: wait for enough movement to know its direction.
+            swipeWaiting = PointF(swipeWaiting.x + dxMm, swipeWaiting.y + dyMm)
+            if (Math.hypot(swipeWaiting.x.toDouble(), swipeWaiting.y.toDouble()) < SWIPE_START_MM) return
+            mx = swipeWaiting.x
+            my = swipeWaiting.y
+            swipeWaiting = PointF()
+            measure()
+        }
         val dm = resources.displayMetrics
         // Pixels per mm on this screen (its real density; the rounded one if that's implausible).
         val dpi = ((dm.xdpi + dm.ydpi) / 2).takeIf { it in 100f..1000f } ?: dm.densityDpi.toFloat()
         val perMm = dpi / 25.4f * SWIPE_GAIN
-        onPan(x, y, dxMm * perMm / width, dyMm * perMm / height, exact = true)
+        onPan(x, y, mx * perMm / width, my * perMm / height)
     }
 
-    /**
-     * [exact]: the movement is the finger's own (a measured swipe): no jump
-     * over the touch slop, the app sees a finger exactly as on the phone.
-     */
-    private fun onPan(x: Float, y: Float, fx: Float, fy: Float, exact: Boolean = false) {
+    /** Movement (mm) of a touchpad swipe whose finger isn't down yet. */
+    private var swipeWaiting = PointF()
+
+    private fun onPan(x: Float, y: Float, fx: Float, fy: Float) {
         if (pcFingerDown()) return
         if (scrolling && !panning) endScroll() // touchpad after wheel: a new drag
         val f = finger(SCROLL_FINGER)
@@ -501,11 +633,19 @@ class ControlService : AccessibilityService() {
         // Android ignores a touch's first few mm (touch slop) before it
         // scrolls: the finger jumps them at the first movement, so the
         // content follows from the first mm instead of lagging, then lurching.
-        val s = if (exact) PointF() else slop ?: run {
+        val s = slop ?: run {
             val len = Math.hypot(panTravel.x.toDouble(), panTravel.y.toDouble()).toFloat()
             if (len < 0.5f) return@run null
             val reach = android.view.ViewConfiguration.get(this).scaledTouchSlop + 2f
-            PointF(panTravel.x / len * reach, panTravel.y / len * reach).also { slop = it }
+            // Mostly along one way: exactly along it, so a list isn't taken
+            // for a pager (or the reverse) by a slightly slanted start.
+            val ax = Math.abs(panTravel.x)
+            val ay = Math.abs(panTravel.y)
+            when {
+                ax > ay * 1.5f -> PointF(Math.copySign(reach, panTravel.x), 0f)
+                ay > ax * 1.5f -> PointF(0f, Math.copySign(reach, panTravel.y))
+                else -> PointF(panTravel.x / len * reach, panTravel.y / len * reach)
+            }.also { slop = it }
         } ?: PointF()
         // At the screen's edge it stops, as a finger would.
         val to = at(
@@ -539,6 +679,7 @@ class ControlService : AccessibilityService() {
 
     /** The PC's fingers left the touchpad: let go now. */
     private fun onPanEnd() {
+        swipeWaiting = PointF()
         if (scrolling && panning) endScroll(byLift = true)
     }
 
@@ -645,7 +786,8 @@ class ControlService : AccessibilityService() {
         val parts = mutableListOf<Part>()
         // The longest any input in this gesture waited, for the timings log.
         var oldest = now
-        for (f in fingers.values) {
+        for ((id, f) in fingers) {
+            val pan = id == SCROLL_FINGER && panning
             val current = f.stroke
             if (current == null) {
                 // Nothing held: moves and lifts left over belong to a touch that's gone.
@@ -673,6 +815,7 @@ class ControlService : AccessibilityService() {
                 val time = when {
                     flick -> FLICK_MS
                     still -> 1L
+                    pan -> SWIPE_SEGMENT_MS
                     else -> FIRST_SEGMENT_MS
                 }
                 // With fingers already held, Android cancels a gesture whose
@@ -708,6 +851,7 @@ class ControlService : AccessibilityService() {
             // As long as the movement took to come in, less how far behind the
             // newest point already is: the mouse's speed, without falling behind.
             val duration = if (newest == 0L) MIN_SEGMENT_MS
+            else if (pan) (if (points.size > 2) SWIPE_CATCH_UP_MS else SWIPE_SEGMENT_MS)
             else ((newest - f.reachedAt) - (now - newest)).coerceIn(MIN_SEGMENT_MS, MAX_SEGMENT_MS)
             if (newest != 0L) f.reachedAt = newest
             val next = try {
@@ -789,6 +933,9 @@ class ControlService : AccessibilityService() {
             3 -> performGlobalAction(GLOBAL_ACTION_RECENTS)
             4 -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
             5 -> performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+            // The power button (the volume ones are done without this service).
+            8 -> if (android.os.Build.VERSION.SDK_INT >= 28) performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+            9 -> performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
             10 -> if (shift) editor()?.let { it.replace(it.start, it.end, "\n") } else enter()
             11 -> delete(forward = false, word = ctrl)
             12 -> delete(forward = true, word = ctrl)

@@ -31,6 +31,15 @@
 //! | 14 AudioStays | UTF-8 name, at most [`MAX_TEXT`] bytes: from the shared device, after `Audio`: its sound plays on headphones there (named), so it stays there and isn't sent; empty: it's sent again |
 //! | 8 Mode | flags u8 (1 = game mode): the viewer's mode; the shared device trades picture size for latency in game mode |
 //! | 15 App | UTF-8 app ID, a 0 byte, UTF-8 name (at most [`MAX_TEXT`] bytes in all): from the shared device: the app in front now (Android: its package and label). The viewer keeps game controls per app |
+//! | 16 Screen | width u16, height u16, corner radii 4 × u16 (top left, top right, bottom right, bottom left), then up to [`MAX_CUTOUTS`] cut-outs, each left, top, right, bottom u16: from the shared device: its screen's shape as it's turned now, in its pixels (Android: `RoundedCorner`, `DisplayCutout`). Sent at the start and when it turns; the viewer draws the device around the picture |
+//! | 17 Rotate | (none): from the viewer: turn the shared screen to the other orientation and hold it there (until pressed again or the session ends) |
+//! | 18 Capture | u8 (1 screenshot, 2 start recording, 3 stop recording): from the viewer: the shared device captures its own screen at full size, saves it there and sends the file to the viewer |
+//! | 19 Recording | u8 (1 recording, 0 not): from the shared device: whether it's recording now (after `Capture`, or when a recording ended by itself) |
+//! | 20 Buttons | up to [`MAX_BUTTONS`] of: button u8 (see [`SideButton`]), edge u8 (0 left, 1 top, 2 right, 3 bottom), from u16, to u16 (along that edge, 0 = its left or top end, 65535 = the other): from the shared device: its physical side buttons as the picture is turned now (a known layout for its model). Sent at the start and when it turns; the viewer draws them on the device's edge, and clicking one sends its `Key` |
+//! | 21 Rotatable | u8 (1 yes, 0 no): from the shared device: whether the app in front lets the screen be turned (`Rotate`); no: its orientation is fixed (the viewer greys its rotate button). Sent when it changes; not sent: assume yes |
+//! | 22 Volume | steps i8 (positive: louder): from the shared device, while the viewer plays its sound (`Audio`): its volume buttons were pressed; the viewer's volume changes instead |
+//! | 23 Media | u8 (see [`MediaButton`]): from the viewer, while it plays the shared device's sound: a media button there (headphones, keyboard), for the shared device's player |
+//! | 24 Playing | u8 (1 yes, 0 no): from the shared device, while the viewer plays its sound: whether media is playing there. Sent at the start and when it changes |
 //!
 //! Keys with mods: Ctrl+Backspace / Ctrl+Delete delete a word, Ctrl+Left /
 //! Right move by a word, Shift with a move selects, Home / End go to the
@@ -55,6 +64,12 @@ pub const AUDIO_CHANNELS: u16 = 2;
 /// Longest text in one message, bytes.
 pub const MAX_TEXT: usize = 1000;
 
+/// Most cut-outs (camera holes, notches) in a `Screen` message.
+pub const MAX_CUTOUTS: usize = 8;
+
+/// Most side buttons in a `Buttons` message.
+pub const MAX_BUTTONS: usize = 8;
+
 /// While a pointer is held still, the viewer repeats its position this often.
 pub const HOLD_REPEAT_MS: u64 = 250;
 
@@ -76,6 +91,51 @@ const RESUMING: u8 = 12;
 const VIEW: u8 = 13;
 const AUDIO_STAYS: u8 = 14;
 const APP: u8 = 15;
+const SCREEN: u8 = 16;
+const ROTATE: u8 = 17;
+const CAPTURE: u8 = 18;
+const RECORDING: u8 = 19;
+const BUTTONS: u8 = 20;
+const ROTATABLE: u8 = 21;
+const VOLUME: u8 = 22;
+const MEDIA: u8 = 23;
+const PLAYING: u8 = 24;
+
+/// A physical button on the shared device's edge (`Input::Buttons`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideButton {
+    VolumeUp = 1,
+    VolumeDown = 2,
+    Power = 3,
+}
+
+/// One side button: which, on which edge (0 left, 1 top, 2 right, 3
+/// bottom, as the picture is turned now), from and to along that edge
+/// (0..=65535 from its left or top end).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ButtonPlace {
+    pub button: SideButton,
+    pub edge: u8,
+    pub from: u16,
+    pub to: u16,
+}
+
+/// A media button on headphones or a keyboard (`Input::Media`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaButton {
+    Play = 1,
+    Pause = 2,
+    Next = 3,
+    Previous = 4,
+}
+
+/// What `Input::Capture` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capture {
+    Screenshot = 1,
+    StartRecording = 2,
+    StopRecording = 3,
+}
 
 /// `Mode` flag: game mode is on.
 pub const GAME: u8 = 1;
@@ -101,6 +161,12 @@ pub enum Key {
     Recents = 3,
     Notifications = 4,
     QuickSettings = 5,
+    /// The side buttons: the media volume one step, the power button
+    /// pressed (locks the screen) or held (the power menu).
+    VolumeUp = 6,
+    VolumeDown = 7,
+    Power = 8,
+    PowerMenu = 9,
     Enter = 10,
     Backspace = 11,
     Delete = 12,
@@ -126,6 +192,10 @@ impl Key {
             3 => Recents,
             4 => Notifications,
             5 => QuickSettings,
+            6 => VolumeUp,
+            7 => VolumeDown,
+            8 => Power,
+            9 => PowerMenu,
             10 => Enter,
             11 => Backspace,
             12 => Delete,
@@ -225,6 +295,40 @@ pub enum Input {
         id: String,
         name: String,
     },
+    /// From the shared device: its screen's shape as it's turned now, in
+    /// its pixels: size, corner radii (top left, top right, bottom right,
+    /// bottom left) and cut-outs (camera holes, notches: left, top, right,
+    /// bottom). Sent at the start and when it turns; older viewers ignore it.
+    Screen(ScreenShape),
+    /// From the viewer: turn the shared screen to the other orientation
+    /// and hold it there.
+    Rotate,
+    /// From the viewer: a screenshot or a recording of the shared screen,
+    /// made there at full size, kept there and sent to the viewer.
+    Capture(Capture),
+    /// From the shared device: whether it's recording now.
+    Recording(bool),
+    /// From the shared device: its side buttons as the picture is turned now.
+    Buttons(Vec<ButtonPlace>),
+    /// From the shared device: whether the app in front lets the screen be
+    /// turned (false: its orientation is fixed, `Rotate` does nothing).
+    Rotatable(bool),
+    /// From the shared device, while its sound plays at the viewer: its
+    /// volume buttons, in steps (positive: louder), for the viewer's volume.
+    Volume(i8),
+    /// From the viewer, while it plays the shared device's sound: a media button.
+    Media(MediaButton),
+    /// From the shared device, while its sound plays at the viewer: media is playing.
+    Playing(bool),
+}
+
+/// A screen's shape (`Input::Screen`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScreenShape {
+    pub width: u16,
+    pub height: u16,
+    pub radii: [u16; 4],
+    pub cutouts: Vec<[u16; 4]>,
 }
 
 /// `t`, cut to at most [`MAX_TEXT`] bytes on a character.
@@ -293,6 +397,31 @@ impl Input {
                 m.extend_from_slice(id.as_bytes());
                 m.push(0);
                 m.extend_from_slice(cut_to(name, MAX_TEXT - id.len() - 1).as_bytes());
+                m
+            }
+            Input::Rotate => vec![ROTATE],
+            Input::Capture(c) => vec![CAPTURE, *c as u8],
+            Input::Recording(on) => vec![RECORDING, u8::from(*on)],
+            Input::Rotatable(on) => vec![ROTATABLE, u8::from(*on)],
+            Input::Volume(steps) => vec![VOLUME, *steps as u8],
+            Input::Media(b) => vec![MEDIA, *b as u8],
+            Input::Playing(on) => vec![PLAYING, u8::from(*on)],
+            Input::Buttons(all) => {
+                let mut m = vec![BUTTONS];
+                for b in all.iter().take(MAX_BUTTONS) {
+                    m.push(b.button as u8);
+                    m.push(b.edge);
+                    m.extend_from_slice(&b.from.to_be_bytes());
+                    m.extend_from_slice(&b.to.to_be_bytes());
+                }
+                m
+            }
+            Input::Screen(s) => {
+                let mut m = vec![SCREEN];
+                let cutouts = s.cutouts.iter().take(MAX_CUTOUTS).flatten();
+                for v in [s.width, s.height].iter().chain(&s.radii).chain(cutouts) {
+                    m.extend_from_slice(&v.to_be_bytes());
+                }
                 m
             }
             Input::View(long) => {
@@ -366,6 +495,58 @@ impl Input {
                     name: String::from_utf8(b[zero + 1..].to_vec()).ok()?,
                 }
             }
+            ROTATE => Input::Rotate,
+            CAPTURE if !b.is_empty() => Input::Capture(match b[0] {
+                1 => Capture::Screenshot,
+                2 => Capture::StartRecording,
+                3 => Capture::StopRecording,
+                _ => return None,
+            }),
+            RECORDING if !b.is_empty() => Input::Recording(b[0] != 0),
+            ROTATABLE if !b.is_empty() => Input::Rotatable(b[0] != 0),
+            VOLUME if !b.is_empty() => Input::Volume(b[0] as i8),
+            MEDIA if !b.is_empty() => Input::Media(match b[0] {
+                1 => MediaButton::Play,
+                2 => MediaButton::Pause,
+                3 => MediaButton::Next,
+                4 => MediaButton::Previous,
+                _ => return None,
+            }),
+            PLAYING if !b.is_empty() => Input::Playing(b[0] != 0),
+            BUTTONS => Input::Buttons(
+                b.chunks_exact(6)
+                    .take(MAX_BUTTONS)
+                    .filter_map(|c| {
+                        let button = match c[0] {
+                            1 => SideButton::VolumeUp,
+                            2 => SideButton::VolumeDown,
+                            3 => SideButton::Power,
+                            _ => return None, // a newer kind: skipped
+                        };
+                        Some(ButtonPlace {
+                            button,
+                            edge: c[1] & 3,
+                            from: u16::from_be_bytes([c[2], c[3]]),
+                            to: u16::from_be_bytes([c[4], c[5]]),
+                        })
+                    })
+                    .collect(),
+            ),
+            SCREEN if b.len() >= 12 => {
+                let at = |i: usize| u16_at(2 * i);
+                let cutouts = (b.len() - 12) / 8;
+                Input::Screen(ScreenShape {
+                    width: at(0),
+                    height: at(1),
+                    radii: [at(2), at(3), at(4), at(5)],
+                    cutouts: (0..cutouts.min(MAX_CUTOUTS))
+                        .map(|c| {
+                            let i = 6 + 4 * c;
+                            [at(i), at(i + 1), at(i + 2), at(i + 3)]
+                        })
+                        .collect(),
+                })
+            }
             SWIPE if b.len() >= 8 => Input::Swipe {
                 x: u16_at(0),
                 y: u16_at(2),
@@ -436,6 +617,48 @@ mod tests {
                 dx: -250,
                 dy: 1234,
             },
+            Input::Screen(ScreenShape {
+                width: 1080,
+                height: 2340,
+                radii: [101, 101, 99, 99],
+                cutouts: vec![[496, 0, 584, 88]],
+            }),
+            Input::Rotate,
+            Input::Capture(Capture::Screenshot),
+            Input::Capture(Capture::StartRecording),
+            Input::Capture(Capture::StopRecording),
+            Input::Recording(true),
+            Input::Recording(false),
+            Input::Buttons(vec![
+                ButtonPlace {
+                    button: SideButton::VolumeUp,
+                    edge: 2,
+                    from: 14000,
+                    to: 19600,
+                },
+                ButtonPlace {
+                    button: SideButton::Power,
+                    edge: 1,
+                    from: 27500,
+                    to: 33400,
+                },
+            ]),
+            Input::Buttons(Vec::new()),
+            Input::Rotatable(false),
+            Input::Rotatable(true),
+            Input::Volume(-1),
+            Input::Volume(2),
+            Input::Media(MediaButton::Play),
+            Input::Media(MediaButton::Previous),
+            Input::Playing(true),
+            Input::Key(Key::VolumeUp, 0),
+            Input::Key(Key::PowerMenu, 0),
+            Input::Screen(ScreenShape {
+                width: 2340,
+                height: 1080,
+                radii: [0; 4],
+                cutouts: Vec::new(),
+            }),
             Input::Text("héllo 👋".into()),
             Input::Text(String::new()),
             Input::Status(ControlStatus::NeedsSetup),
@@ -463,5 +686,22 @@ mod tests {
         assert_eq!(Input::parse(&[KEY, 99]), None);
         assert_eq!(Input::parse(&[TEXT, 0xFF]), None);
         assert_eq!(Input::parse(&[77]), None);
+        assert_eq!(Input::parse(&[SCREEN, 0, 1, 0, 2]), None);
+        assert_eq!(Input::parse(&[CAPTURE, 9]), None);
+        assert_eq!(Input::parse(&[CAPTURE]), None);
+    }
+
+    #[test]
+    fn screen_keeps_at_most_max_cutouts() {
+        let shape = ScreenShape {
+            width: 10,
+            height: 20,
+            radii: [1, 2, 3, 4],
+            cutouts: vec![[1, 2, 3, 4]; MAX_CUTOUTS + 3],
+        };
+        let Some(Input::Screen(got)) = Input::parse(&Input::Screen(shape).encode()) else {
+            panic!()
+        };
+        assert_eq!(got.cutouts.len(), MAX_CUTOUTS);
     }
 }

@@ -25,7 +25,7 @@ class AudioPermissionActivity : Activity() {
         super.onCreate(savedInstanceState)
         Notifications.cancel(this, Notifications.AUDIO_SETUP_ID)
         if (savedInstanceState != null) return
-        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST)
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO) + PhoneSound.PERMISSIONS, REQUEST)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {

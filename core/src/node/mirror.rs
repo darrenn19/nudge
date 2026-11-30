@@ -42,7 +42,7 @@ const UNCLAIMED_TIMEOUT: Duration = Duration::from_secs(15);
 const LOCKED_LIMIT: Duration = if cfg!(test) {
     Duration::from_secs(2)
 } else {
-    Duration::from_secs(180)
+    Duration::from_secs(60)
 };
 
 /// This device's part in a session.

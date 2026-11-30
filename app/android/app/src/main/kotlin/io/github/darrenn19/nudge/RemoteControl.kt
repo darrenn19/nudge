@@ -1,7 +1,10 @@
 package io.github.darrenn19.nudge
 
 import android.content.Context
+import android.media.AudioManager
+import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
 import kotlin.concurrent.thread
 
 /**
@@ -29,6 +32,12 @@ class RemoteControl(
     private val onAudio: (Boolean) -> Unit = {},
     /** The picture's longer side as the PC shows it, px. */
     private val onView: (Int) -> Unit = {},
+    /** The PC's rotate button: turn the screen the other way. */
+    private val onRotate: () -> Unit = {},
+    /** The PC asks for a screenshot (1), to start (2) or stop (3) recording. */
+    private val onCapture: (Int) -> Unit = {},
+    /** The app in front keeps one orientation (true) or turns ([ControlService.frontFixed]). */
+    private val onFixed: (Boolean) -> Unit = {},
 ) {
     companion object {
         private const val TAG = "Nudge"
@@ -49,6 +58,27 @@ class RemoteControl(
 
         /** The `View` message: how big the PC shows the picture. */
         private const val VIEW = 13
+
+        /** The `Rotate` and `Capture` messages (the PC's pill). */
+        private const val ROTATE = 17
+        private const val CAPTURE = 18
+
+        /** The `Key` message, and the volume buttons' keys. */
+        private const val KEY = 3
+        private const val VOLUME_UP = 6
+        private const val VOLUME_DOWN = 7
+
+        /** The `Media` message: a media button on the PC (its headphones, its keyboard). */
+        private const val MEDIA = 23
+        private val MEDIA_KEYS = mapOf(
+            1 to KeyEvent.KEYCODE_MEDIA_PLAY,
+            2 to KeyEvent.KEYCODE_MEDIA_PAUSE,
+            3 to KeyEvent.KEYCODE_MEDIA_NEXT,
+            4 to KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+        )
+
+        /** Media has stopped once nothing played for this long (tracks change with a gap). */
+        private const val STOPPED_MS = 600L
     }
 
     @Volatile
@@ -58,8 +88,47 @@ class RemoteControl(
     private var told = 0
     private var asked = false
 
+    /** When the app in front was last checked ([ControlService.checkFront]), ns. */
+    private var lastFrontCheck = 0L
+
     /** The app in front the PC was last told about ([Core.mirrorApp]). */
     private var toldApp: ControlService.App? = null
+
+    private val audio = context.getSystemService(AudioManager::class.java)
+
+    /** Whether media plays, as the PC was last told; null: not told (it doesn't play this phone's sound). */
+    private var toldPlaying: Boolean? = null
+    private var playedAt = 0L
+    private var checkedPlaying = 0L
+
+    /** While the PC plays this phone's sound: tells it when media starts or stops. */
+    private fun tellPlaying() {
+        if (!PhoneSound.active) {
+            toldPlaying = null
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        // Asking Android takes a moment: not for every one of a swipe's messages.
+        if (now - checkedPlaying < 150) return
+        checkedPlaying = now
+        val sounding = audio?.isMusicActive == true
+        if (sounding) playedAt = now
+        val playing = sounding || (toldPlaying == true && now - playedAt < STOPPED_MS)
+        if (playing == toldPlaying) return
+        toldPlaying = playing
+        Core.mirrorPlaying(session, playing)
+        Log.i(TAG, "mirror media: ${if (playing) "playing" else "not playing"}")
+    }
+
+    private fun mediaButton(button: Int) {
+        val key = MEDIA_KEYS[button] ?: return
+        if (!PhoneSound.active) return
+        Log.i(TAG, "mirror media: ${KeyEvent.keyCodeToString(key)} from the PC")
+        runCatching {
+            audio?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key))
+            audio?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
+        }.onFailure { Log.w(TAG, "mirror media", it) }
+    }
 
     fun start() {
         ControlService.watching = true
@@ -71,6 +140,7 @@ class RemoteControl(
                 Log.w(TAG, "control: input stopped", e)
             }
             ControlService.watching = false
+            ControlService.instance?.onFrontFixed = null
             ControlService.instance?.release()
             Notifications.cancel(context, Notifications.CONTROL_SETUP_ID)
         }
@@ -85,6 +155,16 @@ class RemoteControl(
             val m = Core.mirrorInput(session, WAIT_MS)
             if (m != null && m.isEmpty()) return // the session ended
             val service = ControlService.instance
+            // Whether the app in front may be turned: told at once by the
+            // service (an app opening), and checked here (the service
+            // turned on mid-session).
+            if (service != null && service.onFrontFixed == null) service.onFrontFixed = onFixed
+            val now = System.nanoTime()
+            if (service != null && now - lastFrontCheck > 300_000_000L) {
+                lastFrontCheck = now
+                android.os.Handler(android.os.Looper.getMainLooper()).post { service.checkFront() }
+            }
+            tellPlaying()
             if (m != null && told == 0) told = -1 // heard from the PC: it can be told now
             if (told != 0) status(service)
             // The PC keeps game controls per app: it hears which is in front.
@@ -107,8 +187,34 @@ class RemoteControl(
                 if (m.size >= 2) onAudio(m[1].toInt() != 0)
                 continue
             }
+            if (m[0].toInt() == MEDIA) {
+                if (m.size >= 2) mediaButton(m[1].toInt())
+                continue
+            }
             if (m[0].toInt() == VIEW) {
                 if (m.size >= 3) onView(((m[1].toInt() and 0xFF) shl 8) or (m[2].toInt() and 0xFF))
+                continue
+            }
+            // The pill's buttons: about the screen, not control (no switch needed).
+            if (m[0].toInt() == ROTATE) {
+                onRotate()
+                continue
+            }
+            if (m[0].toInt() == CAPTURE) {
+                if (m.size >= 2) onCapture(m[1].toInt())
+                continue
+            }
+            // The volume buttons: any app may change the volume (no switch
+            // needed); Android shows its volume panel.
+            if (m[0].toInt() == KEY && m.size >= 2 && (m[1].toInt() == VOLUME_UP || m[1].toInt() == VOLUME_DOWN)) {
+                // The PC plays the sound: it's the PC's volume.
+                if (PhoneSound.active) {
+                    PhoneSound.step(if (m[1].toInt() == VOLUME_UP) 1 else -1)
+                    continue
+                }
+                val audio = context.getSystemService(android.media.AudioManager::class.java)
+                val way = if (m[1].toInt() == VOLUME_UP) android.media.AudioManager.ADJUST_RAISE else android.media.AudioManager.ADJUST_LOWER
+                runCatching { audio?.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, way, android.media.AudioManager.FLAG_SHOW_UI) }
                 continue
             }
             if (service == null) {
