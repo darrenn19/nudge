@@ -40,6 +40,8 @@
 //! | 22 Volume | steps i8 (positive: louder): from the shared device, while the viewer plays its sound (`Audio`): its volume buttons were pressed; the viewer's volume changes instead |
 //! | 23 Media | u8 (see [`MediaButton`]): from the viewer, while it plays the shared device's sound: a media button there (headphones, keyboard), for the shared device's player |
 //! | 24 Playing | u8 (1 yes, 0 no): from the shared device, while the viewer plays its sound: whether media is playing there. Sent at the start and when it changes |
+//! | 25 LongPress | x u16, y u16: from the viewer (a right click): the long press action of what is there, at once where the shared device can; otherwise a finger held that long |
+//! | 26 Pinch | x u16, y u16, scale u16 (1/1000), angle i16 (1/1000 rad, clockwise), dx i16, dy i16 (1/100 mm): two fingers around a point, as they are now compared with the pinch's start: that much further apart, turned and moved. Scale 0: still there, unchanged; ends with PanEnd |
 //!
 //! Keys with mods: Ctrl+Backspace / Ctrl+Delete delete a word, Ctrl+Left /
 //! Right move by a word, Shift with a move selects, Home / End go to the
@@ -100,6 +102,8 @@ const ROTATABLE: u8 = 21;
 const VOLUME: u8 = 22;
 const MEDIA: u8 = 23;
 const PLAYING: u8 = 24;
+const LONG_PRESS: u8 = 25;
+const PINCH: u8 = 26;
 
 /// A physical button on the shared device's edge (`Input::Buttons`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +324,13 @@ pub enum Input {
     Media(MediaButton),
     /// From the shared device, while its sound plays at the viewer: media is playing.
     Playing(bool),
+    /// From the viewer: the long press action of what is at this point (a
+    /// right click), without a long press's wait where possible.
+    LongPress { x: u16, y: u16 },
+    /// From the viewer: two fingers around (x, y), compared with how the
+    /// pinch started: `scale` in 1/1000, `angle` in 1/1000 rad clockwise,
+    /// moved by `dx`, `dy` 1/100 mm. Ends with `PanEnd`.
+    Pinch { x: u16, y: u16, scale: u16, angle: i16, dx: i16, dy: i16 },
 }
 
 /// A screen's shape (`Input::Screen`).
@@ -406,6 +417,20 @@ impl Input {
             Input::Volume(steps) => vec![VOLUME, *steps as u8],
             Input::Media(b) => vec![MEDIA, *b as u8],
             Input::Playing(on) => vec![PLAYING, u8::from(*on)],
+            Input::LongPress { x, y } => {
+                let mut m = vec![LONG_PRESS];
+                for v in [*x, *y] {
+                    m.extend_from_slice(&v.to_be_bytes());
+                }
+                m
+            }
+            Input::Pinch { x, y, scale, angle, dx, dy } => {
+                let mut m = vec![PINCH];
+                for v in [*x, *y, *scale, *angle as u16, *dx as u16, *dy as u16] {
+                    m.extend_from_slice(&v.to_be_bytes());
+                }
+                m
+            }
             Input::Buttons(all) => {
                 let mut m = vec![BUTTONS];
                 for b in all.iter().take(MAX_BUTTONS) {
@@ -513,6 +538,15 @@ impl Input {
                 _ => return None,
             }),
             PLAYING if !b.is_empty() => Input::Playing(b[0] != 0),
+            LONG_PRESS if b.len() >= 4 => Input::LongPress { x: u16_at(0), y: u16_at(2) },
+            PINCH if b.len() >= 12 => Input::Pinch {
+                x: u16_at(0),
+                y: u16_at(2),
+                scale: u16_at(4),
+                angle: u16_at(6) as i16,
+                dx: u16_at(8) as i16,
+                dy: u16_at(10) as i16,
+            },
             BUTTONS => Input::Buttons(
                 b.chunks_exact(6)
                     .take(MAX_BUTTONS)
@@ -651,6 +685,8 @@ mod tests {
             Input::Media(MediaButton::Play),
             Input::Media(MediaButton::Previous),
             Input::Playing(true),
+            Input::LongPress { x: 1, y: 65535 },
+            Input::Pinch { x: 1, y: 2, scale: 1500, angle: -300, dx: -7, dy: 8 },
             Input::Key(Key::VolumeUp, 0),
             Input::Key(Key::PowerMenu, 0),
             Input::Screen(ScreenShape {

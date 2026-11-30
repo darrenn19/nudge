@@ -3,8 +3,11 @@
 //! and the phone carries out (`ControlService.kt`).
 //!
 //! - Left button: a finger (click = tap, hold = long press, drag = swipe).
-//! - Right button or mouse "back" button: Back. Middle button: Home. Mouse
-//!   "forward" button: Recents.
+//! - Right button: what a long press does there, at once (`LongPress`).
+//!   Mouse "back" button: Back. Middle button: Home. Mouse "forward"
+//!   button: Recents.
+//! - Two fingers moving apart or together on the touchpad, or Ctrl and the
+//!   wheel: two fingers pinching on the phone (`Pinch`).
 //! - Mouse wheel: scrolling where the pointer is (over the picture only), a
 //!   fixed step per notch.
 //!   Touchpad (two-finger) scrolling: like a finger on the phone. The
@@ -125,6 +128,21 @@ const SWIPE_KEEPALIVE: Duration = Duration::from_millis(200);
 /// included: this long without a report, the fingers have left it.
 const PAD_SILENT: Duration = Duration::from_millis(60);
 
+/// Two fingers on the pad are a swipe once their middle has moved this far
+/// (mm), more than they moved apart; a pinch once they've moved apart (or
+/// together) this far, more than their middle moved. A tap's jitter is neither.
+const SWIPE_MM: f64 = 0.35;
+const PINCH_MM: f64 = 1.0;
+
+/// `MK_CONTROL`, in a wheel message.
+const MK_CONTROL_BIT: usize = 8;
+
+/// Ctrl + one wheel notch zooms this much.
+const ZOOM_PER_NOTCH: f64 = 1.2;
+/// The pinch it makes moves this often, and ends after this long without more.
+const ZOOM_EVERY: Duration = Duration::from_millis(8);
+const ZOOM_IDLE: Duration = Duration::from_millis(250);
+
 /// Windows' own scrolling from the touchpad is ignored this long after
 /// two fingers were on it: the measured swipe has it covered.
 const PAD_WHEEL_QUIET: Duration = Duration::from_millis(500);
@@ -216,6 +234,10 @@ struct State {
     swipe: Option<PadSwipe>,
     /// Swipe movement not sent yet: where, and mm moved (`MOVE_EVERY`).
     swipe_pending: Option<(u16, u16, f64, f64)>,
+    /// A pinch on the touchpad not sent yet (`MOVE_EVERY`; the newest counts).
+    pinch_pending: Option<Input>,
+    /// Ctrl + wheel zooming, while it lasts.
+    zoom: Option<Zoom>,
     /// When two or more fingers were last on the touchpad.
     two_fingers_at: Option<Instant>,
     /// The picture's longer side last told to the phone, and the one seen
@@ -224,12 +246,47 @@ struct State {
     view_seen: Option<(u16, Instant)>,
 }
 
-/// A two-finger swipe on the touchpad, sent to the phone 1:1 in mm.
+/// What fingers on the touchpad are doing.
+#[derive(Clone, Copy, PartialEq)]
+enum PadMove {
+    /// Not enough movement yet to tell.
+    Undecided,
+    Swipe,
+    /// The two fingers' distance and angle when it started, and the angle now.
+    Pinch { apart: f64, angle: f64, turned: f64 },
+}
+
+/// Ctrl + wheel: a pinch at the cursor, gliding to the zoom asked for (both
+/// as logarithms).
+struct Zoom {
+    x: u16,
+    y: u16,
+    now: f64,
+    target: f64,
+    sent: Instant,
+    asked: Instant,
+}
+
+impl Zoom {
+    fn input(&self) -> Input {
+        Input::Pinch { x: self.x, y: self.y, scale: pinch_scale(self.now.exp()), angle: 0, dx: 0, dy: 0 }
+    }
+}
+
+fn pinch_scale(s: f64) -> u16 {
+    (s * 1000.0).round().clamp(1.0, 65535.0) as u16
+}
+
+/// A two-finger swipe on the touchpad, sent to the phone 1:1 in mm; or a pinch.
 struct PadSwipe {
     /// The fingers making it: another finger joining or one leaving starts afresh.
     ids: Vec<u32>,
     /// Their centre (mm on the pad) as last seen.
     at: (f64, f64),
+    /// Swipe or pinch, and how they were when they came down (the first two).
+    what: PadMove,
+    start: (f64, f64),
+    start_pair: [(f64, f64); 2],
     /// Where on the picture the pointer was when it started.
     from: (u16, u16),
     /// Movement has gone to the phone (it gets `PanEnd` at the end).
@@ -863,6 +920,57 @@ fn flush_moves(s: &mut State) {
             w.sent = Instant::now();
         }
     }
+    if let Some(p) = s.pinch_pending.take() {
+        emit(s, p);
+        s.moved_at = Some(Instant::now());
+        if let Some(w) = &mut s.swipe {
+            w.sent = Instant::now();
+        }
+    }
+}
+
+/// Distance between two fingers, and the angle from the first to the second.
+fn pair(p: [(f64, f64); 2]) -> (f64, f64) {
+    let (dx, dy) = (p[1].0 - p[0].0, p[1].1 - p[0].1);
+    (dx.hypot(dy), dy.atan2(dx))
+}
+
+/// Ctrl + wheel over the picture.
+fn zoom_wheel(s: &mut State, x: u16, y: u16, delta: i16) {
+    let by = f64::from(delta) / 120.0 * ZOOM_PER_NOTCH.ln();
+    let now = Instant::now();
+    // The other way, or as far as fingers go: a new pinch.
+    if let Some(z) = &s.zoom
+        && (z.target * by < 0.0 || z.target.abs() > 0.9)
+    {
+        s.zoom = None;
+        send(s, Input::PanEnd);
+    }
+    let z = s.zoom.get_or_insert(Zoom { x, y, now: 0.0, target: 0.0, sent: now, asked: now });
+    z.target += by;
+    z.asked = now;
+}
+
+/// From `tick`: the pinch glides on, and ends.
+fn zoom_step(s: &mut State) {
+    let Some(z) = &mut s.zoom else { return };
+    if z.sent.elapsed() < ZOOM_EVERY {
+        return;
+    }
+    let left = z.target - z.now;
+    if left.abs() > 0.004 {
+        z.now += if left.abs() < 0.02 { left } else { left * 0.35 };
+        z.sent = Instant::now();
+        let input = z.input();
+        send(s, input);
+    } else if z.asked.elapsed() >= ZOOM_IDLE {
+        s.zoom = None;
+        send(s, Input::PanEnd);
+    } else if z.sent.elapsed() >= SWIPE_KEEPALIVE {
+        z.sent = Instant::now();
+        let input = z.input();
+        send(s, input);
+    }
 }
 
 /// A frame of touchpad fingers: two or more moving together are a swipe,
@@ -883,6 +991,51 @@ fn on_pad(s: &mut State, hwnd: HWND, fingers: Vec<super::touchpad::Contact>) {
     let at = (fingers.iter().map(|f| f.x).sum::<f64>() / n, fingers.iter().map(|f| f.y).sum::<f64>() / n);
     match &mut s.swipe {
         Some(w) if w.ids == ids => {
+            let mut two = [at, at];
+            if let [a, b, ..] = &w.ids[..] {
+                for f in &fingers {
+                    if f.id == *a {
+                        two[0] = (f.x, f.y);
+                    } else if f.id == *b {
+                        two[1] = (f.x, f.y);
+                    }
+                }
+            }
+            if w.what == PadMove::Undecided {
+                let moved = (at.0 - w.start.0).hypot(at.1 - w.start.1);
+                let (before, _) = pair(w.start_pair);
+                let (apart, angle) = pair(two);
+                let spread = (apart - before).abs();
+                if w.ids.len() == 2 && spread >= PINCH_MM && spread > moved * 1.2 && before > 1.0 {
+                    w.what = PadMove::Pinch { apart: before, angle, turned: angle };
+                    w.start = at;
+                } else if moved >= SWIPE_MM && moved > spread * 0.8 {
+                    w.what = PadMove::Swipe; // all of its movement so far goes
+                } else {
+                    return;
+                }
+            }
+            if let PadMove::Pinch { apart, angle, turned } = &mut w.what {
+                let (now, a) = pair(two);
+                // Through half a turn it would jump: the short way round.
+                let pi = std::f64::consts::PI;
+                *turned += (a - *turned + pi).rem_euclid(2.0 * pi) - pi;
+                let small = |v: f64| v.round().clamp(-32767.0, 32767.0) as i16;
+                w.moved = true;
+                w.at = at;
+                s.pinch_pending = Some(Input::Pinch {
+                    x: w.from.0,
+                    y: w.from.1,
+                    scale: pinch_scale(now / *apart),
+                    angle: small((*turned - *angle) * 1000.0),
+                    dx: small((at.0 - w.start.0) * 100.0),
+                    dy: small((at.1 - w.start.1) * 100.0),
+                });
+                if move_due(s) {
+                    flush_moves(s);
+                }
+                return;
+            }
             let (dx, dy) = (at.0 - w.at.0, at.1 - w.at.1);
             w.at = at;
             if dx == 0.0 && dy == 0.0 {
@@ -899,13 +1052,33 @@ fn on_pad(s: &mut State, hwnd: HWND, fingers: Vec<super::touchpad::Contact>) {
         }
         _ => {
             // A new swipe, or fingers joined or left: carry on from here (no jump).
-            let moved = s.swipe.as_ref().is_some_and(|w| w.moved);
+            let mut moved = s.swipe.as_ref().is_some_and(|w| w.moved);
+            let mut what = if moved { PadMove::Swipe } else { PadMove::Undecided };
+            if s.swipe.as_ref().is_some_and(|w| matches!(w.what, PadMove::Pinch { .. })) {
+                // A pinch is its two fingers': over, and the new ones start afresh.
+                send(s, Input::PanEnd);
+                moved = false;
+                what = PadMove::Undecided;
+            }
+            if s.zoom.take().is_some() {
+                send(s, Input::PanEnd);
+            }
+            let mut start_pair = [at, at];
+            if let [a, b, ..] = &ids[..] {
+                for f in &fingers {
+                    if f.id == *a {
+                        start_pair[0] = (f.x, f.y);
+                    } else if f.id == *b {
+                        start_pair[1] = (f.x, f.y);
+                    }
+                }
+            }
             // A new one starts where the cursor is, like a finger put down
             // there: only over the picture (the touchpad reports come
             // wherever the cursor is, other windows included).
             let from = s.swipe.as_ref().map(|w| w.from).or_else(|| cursor_on_picture(s, hwnd));
             let Some(from) = from else { return };
-            s.swipe = Some(PadSwipe { ids, at, from, moved, sent: Instant::now() });
+            s.swipe = Some(PadSwipe { ids, at, what, start: at, start_pair, from, moved, sent: Instant::now() });
         }
     }
 }
@@ -1001,11 +1174,16 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
                 send(s, Input::Touch { action: TouchAction::Cancel, pointer: MOUSE, x, y });
             }
             // Like a click: on the phone's picture, not the bars around it.
-            WM_RBUTTONUP => {
+            // On the press, as it's quickest (a long press has to be held
+            // where the phone can't do it at once).
+            WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
                 let (x, y) = client_point(lp);
-                place(s, x, y, false)?;
-                send(s, Input::Key(Key::Back, 0));
+                let (x, y) = place(s, x, y, false)?;
+                if s.down.is_none() {
+                    send(s, Input::LongPress { x, y });
+                }
             }
+            WM_RBUTTONUP => {}
             WM_MBUTTONUP => {
                 let (x, y) = client_point(lp);
                 place(s, x, y, false)?;
@@ -1016,7 +1194,7 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
                 send(s, Input::Key(key, 0));
                 return Some(LRESULT(1)); // XBUTTON messages want TRUE
             }
-            WM_RBUTTONDOWN | WM_MBUTTONDOWN => {}
+            WM_MBUTTONDOWN => {}
             WM_XBUTTONDOWN => return Some(LRESULT(1)),
             // A touchpad report: fingers are on it. Windows still needs it.
             WM_INPUT => {
@@ -1050,6 +1228,12 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
                 if s.pad.works()
                     && (touchpad || s.two_fingers_at.is_some_and(|t| t.elapsed() < PAD_WHEEL_QUIET))
                 {
+                    return Some(LRESULT(0));
+                }
+                // Ctrl + wheel (and a pinch on a touchpad that can't be
+                // measured, which Windows turns into that): zoom.
+                if msg == WM_MOUSEWHEEL && wp.0 & MK_CONTROL_BIT != 0 {
+                    zoom_wheel(s, x, y, delta);
                     return Some(LRESULT(0));
                 }
                 // Windows' momentum after the fingers left: the phone's own
@@ -1150,9 +1334,14 @@ pub(super) fn back() {
 pub(super) fn tick() {
     // Setting the title sends the window a message: done after the state is let go of.
     let retitle = STATE.with_borrow_mut(|s| {
-        if (s.move_pending.is_some() || s.pan_pending.is_some() || s.swipe_pending.is_some()) && move_due(s) {
+        let pending = s.move_pending.is_some()
+            || s.pan_pending.is_some()
+            || s.swipe_pending.is_some()
+            || s.pinch_pending.is_some();
+        if pending && move_due(s) {
             flush_moves(s);
         }
+        zoom_step(s);
         // The picture's size settled at a new one: the phone encodes just that much.
         if let Some(r) = s.picture {
             let long = (r.right - r.left).max(r.bottom - r.top).clamp(1, u16::MAX as i32) as u16;
@@ -1180,7 +1369,12 @@ pub(super) fn tick() {
             && w.sent.elapsed() >= SWIPE_KEEPALIVE
         {
             let (x, y) = w.from;
-            s.swipe_pending = Some((x, y, 0.0, 0.0));
+            if w.what == PadMove::Swipe {
+                s.swipe_pending = Some((x, y, 0.0, 0.0));
+            } else if let PadMove::Pinch { .. } = w.what {
+                // Scale 0: as it was.
+                s.pinch_pending = Some(Input::Pinch { x, y, scale: 0, angle: 0, dx: 0, dy: 0 });
+            }
             flush_moves(s);
         }
         if let Some((x, y)) = s.down
@@ -1261,5 +1455,75 @@ pub(super) fn tick() {
         unsafe {
             let _ = SetWindowTextW(hwnd, PCWSTR(title.as_ptr()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::touchpad::Contact;
+    use super::*;
+
+    /// What the phone hears when two fingers (25 mm apart) move by these steps, 10 times, and lift.
+    fn gesture(a: (f64, f64), b: (f64, f64)) -> Vec<Input> {
+        let (to, mut from) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = State { to: Some(to), ..State::default() };
+        let at = |k: f64| {
+            vec![
+                Contact { id: 1, x: 40.0 + a.0 * k, y: 30.0 + a.1 * k },
+                Contact { id: 2, x: 65.0 + b.0 * k, y: 30.0 + b.1 * k },
+            ]
+        };
+        s.swipe = Some(PadSwipe {
+            ids: vec![1, 2],
+            at: (52.5, 30.0),
+            what: PadMove::Undecided,
+            start: (52.5, 30.0),
+            start_pair: [(40.0, 30.0), (65.0, 30.0)],
+            from: (100, 200),
+            moved: false,
+            sent: Instant::now(),
+        });
+        for k in 1..=10 {
+            on_pad(&mut s, HWND::default(), at(f64::from(k)));
+        }
+        on_pad(&mut s, HWND::default(), Vec::new());
+        std::iter::from_fn(|| from.try_recv().ok()).collect()
+    }
+
+    fn pinches(v: &[Input]) -> Vec<(u16, i16)> {
+        v.iter().filter_map(|i| if let Input::Pinch { scale, angle, .. } = i { Some((*scale, *angle)) } else { None }).collect()
+    }
+
+    #[test]
+    fn swipes_stay_swipes() {
+        // Straight, sideways, and with one finger leading.
+        for (a, b) in [((0.0, 1.0), (0.0, 1.0)), ((1.0, 0.0), (1.0, 0.0)), ((1.0, 0.0), (0.8, 0.0)), ((0.1, -1.0), (-0.1, -0.8))] {
+            let v = gesture(a, b);
+            assert!(pinches(&v).is_empty(), "{a:?} {b:?}: {v:?}");
+            assert!(v.iter().any(|i| matches!(i, Input::Swipe { .. })), "{a:?} {b:?}: {v:?}");
+            assert_eq!(v.last(), Some(&Input::PanEnd));
+        }
+    }
+
+    #[test]
+    fn pinches_are_pinches() {
+        // Both fingers, then only one of them, apart and together.
+        for (a, b, out) in [
+            ((-0.5, 0.0), (0.5, 0.0), true),
+            ((0.5, 0.0), (-0.5, 0.0), false),
+            ((0.0, 0.0), (1.0, 0.0), true),
+            ((1.0, 0.0), (0.0, 0.0), false),
+        ] {
+            let v = gesture(a, b);
+            assert!(!v.iter().any(|i| matches!(i, Input::Swipe { .. })), "{a:?} {b:?}: {v:?}");
+            let (scale, _) = *pinches(&v).last().expect("no pinch");
+            assert!(if out { scale > 1300 } else { scale < 700 }, "{a:?} {b:?}: {scale}");
+            assert_eq!(v.last(), Some(&Input::PanEnd));
+        }
+    }
+
+    #[test]
+    fn a_tap_is_neither() {
+        assert!(gesture((0.02, 0.01), (-0.03, 0.02)).is_empty());
     }
 }

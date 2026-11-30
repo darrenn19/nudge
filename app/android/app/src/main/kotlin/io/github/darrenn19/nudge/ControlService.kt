@@ -141,6 +141,21 @@ class ControlService : AccessibilityService() {
         /** The scrolling finger's number (the PC's are 0-255). */
         private const val SCROLL_FINGER = 1000
 
+        /** A pinch's two fingers, and the one held for a right click. */
+        private const val PINCH_A = 1001
+        private const val PINCH_B = 1002
+        private const val LONG_FINGER = 1003
+
+        /**
+         * The finger is held this much longer than Android's long press time
+         * (apps may have their own, and its answer comes at that time
+         * anyway): lifted too soon, it would be a tap.
+         */
+        private const val LONG_HOLD_MS = 250L
+
+        /** Looking for what's under a right click takes at most this long; then a finger is held. */
+        private const val LOOK_MS = 120L
+
         /** A scrolling finger stays this far from the screen's edges. */
         private const val EDGE_FRACTION = 0.03f
 
@@ -359,6 +374,13 @@ class ControlService : AccessibilityService() {
      */
     fun swipe(x: Float, y: Float, dxMm: Float, dyMm: Float) = act { onSwipe(x, y, dxMm, dyMm) }
 
+    /** A right click: what a long press does there ([onLongPress]). */
+    fun longPress(x: Float, y: Float) = act { onLongPress(x, y) }
+
+    /** Two fingers around a point, compared with the pinch's start ([onPinch]). */
+    fun pinch(x: Float, y: Float, scale: Float, angle: Float, dxMm: Float, dyMm: Float) =
+        act { onPinch(x, y, scale, angle, dxMm, dyMm) }
+
     /** The PC's fingers left the touchpad. */
     fun panEnd() = act { onPanEnd() }
 
@@ -370,9 +392,10 @@ class ControlService : AccessibilityService() {
     /** The session ended: let go of anything held. */
     fun release() = act {
         for ((id, f) in fingers) {
-            if (id != SCROLL_FINGER && f.down) lift(f)
+            if (id < SCROLL_FINGER && f.down) lift(f)
         }
         if (scrolling) endScroll()
+        endPinch()
     }
 
     // Everything from the PC goes through one queue, in order, on [handler].
@@ -413,7 +436,7 @@ class ControlService : AccessibilityService() {
     fun liftIfQuiet(quietMs: Long) = act {
         val now = SystemClock.uptimeMillis()
         for ((id, f) in fingers) {
-            if (id != SCROLL_FINGER && f.down && now - f.heardAt >= quietMs) {
+            if (id < SCROLL_FINGER && f.down && now - f.heardAt >= quietMs) {
                 Log.i(TAG, "control: no word from the PC about finger $id, lifting")
                 lift(f)
             }
@@ -499,7 +522,7 @@ class ControlService : AccessibilityService() {
 
     private fun finger(id: Int) = fingers.getOrPut(id) { Finger() }
 
-    private fun pcFingerDown() = fingers.any { (id, f) -> id != SCROLL_FINGER && f.down }
+    private fun pcFingerDown() = fingers.any { (id, f) -> id < SCROLL_FINGER && f.down }
 
     private fun lift(f: Finger) {
         f.down = false
@@ -513,6 +536,7 @@ class ControlService : AccessibilityService() {
         when (action) {
             0 -> {
                 if (scrolling) endScroll()
+                endPinch()
                 if (f.down) f.ops.addLast(Op.Up(f.last)) // its "up" was lost
                 if (!pcFingerDown()) measure()
                 f.down = true
@@ -590,18 +614,23 @@ class ControlService : AccessibilityService() {
             swipeWaiting = PointF()
             measure()
         }
-        val dm = resources.displayMetrics
-        // Pixels per mm on this screen (its real density; the rounded one if that's implausible).
-        val dpi = ((dm.xdpi + dm.ydpi) / 2).takeIf { it in 100f..1000f } ?: dm.densityDpi.toFloat()
-        val perMm = dpi / 25.4f * SWIPE_GAIN
+        val perMm = perMm()
         onPan(x, y, mx * perMm / width, my * perMm / height)
+    }
+
+    /** Pixels the finger moves per mm on the touchpad. */
+    private fun perMm(): Float {
+        val dm = resources.displayMetrics
+        // This screen's real density; the rounded one if that's implausible.
+        val dpi = ((dm.xdpi + dm.ydpi) / 2).takeIf { it in 100f..1000f } ?: dm.densityDpi.toFloat()
+        return dpi / 25.4f * SWIPE_GAIN
     }
 
     /** Movement (mm) of a touchpad swipe whose finger isn't down yet. */
     private var swipeWaiting = PointF()
 
     private fun onPan(x: Float, y: Float, fx: Float, fy: Float) {
-        if (pcFingerDown()) return
+        if (pcFingerDown() || longHeld) return
         if (scrolling && !panning) endScroll() // touchpad after wheel: a new drag
         val f = finger(SCROLL_FINGER)
         val now = SystemClock.uptimeMillis()
@@ -681,6 +710,167 @@ class ControlService : AccessibilityService() {
     private fun onPanEnd() {
         swipeWaiting = PointF()
         if (scrolling && panning) endScroll(byLift = true)
+        endPinch()
+    }
+
+    // ---- Pinching ----
+
+    /** A pinch under way: where its middle started, half the fingers' distance then, their line's angle. */
+    private class Pinching(val centre: PointF, val half: Float, val axis: Double, val apart: Boolean) {
+        var heardAt = 0L
+    }
+
+    private var pinching: Pinching? = null
+
+    /**
+     * Two fingers around ([x], [y]): [scale] times as far apart as when the
+     * pinch started, turned by [angle], their middle moved by [dxMm], [dyMm].
+     *
+     * Android ignores pinches closer than its minimum span (27 mm), and the
+     * screen's edges end them, so the fingers start where there's room: along
+     * the way the screen has more of it, close to the minimum for zooming in
+     * and far apart for zooming out. Only how much they move apart counts.
+     */
+    private fun onPinch(x: Float, y: Float, scale: Float, angle: Float, dxMm: Float, dyMm: Float) {
+        val now = SystemClock.uptimeMillis()
+        if (scale <= 0f) { // resting
+            pinching?.heardAt = now
+            return
+        }
+        if (pcFingerDown() || longHeld) return
+        var p = pinching
+        val a = finger(PINCH_A)
+        val b = finger(PINCH_B)
+        if (p == null) {
+            if (scrolling) endScroll()
+            measure()
+            // (Some phones allow far less: too close to zoom smoothly.)
+            val min = maxOf(minSpan(), 130f * resources.displayMetrics.density) / 2f
+            var cx = x * (width - 1)
+            var cy = y * (height - 1)
+            val roomX = minOf(cx - edgeX(), width - edgeX() - cx)
+            val roomY = minOf(cy - edgeY(), height - edgeY() - cy)
+            val vertical = roomY >= roomX
+            val most = (if (vertical) height / 2 - edgeY() else width / 2 - edgeX())
+            val want = if (scale >= 1f) min * 1.3f else min * 2.6f
+            val half = minOf(want, maxOf(if (vertical) roomY else roomX, min * 1.15f), most)
+            // Too close to an edge even for the least: moved in a little.
+            if (vertical) cy = cy.coerceIn(edgeY() + half, height - edgeY() - half)
+            else cx = cx.coerceIn(edgeX() + half, width - edgeX() - half)
+            p = Pinching(PointF(cx, cy), half, if (vertical) Math.PI / 2 else 0.0, scale >= 1f)
+            pinching = p
+            p.heardAt = now
+            place(p, 1f, 0f, 0f, 0f, 0f).let { (one, two) ->
+                a.ops.addLast(Op.Down(one))
+                b.ops.addLast(Op.Down(two))
+            }
+            watchPinch(p)
+            Log.i(TAG, "control: pinch at ${cx.toInt()},${cy.toInt()}, ${(half * 2).toInt()} px apart")
+        }
+        p.heardAt = now
+        // The first few px Android ignores (touch slop, on both fingers): jumped.
+        val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop * (if (p.apart) 1f else -1f)
+        val perMm = perMm()
+        val (one, two) = place(p, scale, angle, dxMm * perMm, dyMm * perMm, slop)
+        a.ops.addLast(Op.Move(one))
+        b.ops.addLast(Op.Move(two))
+        pump()
+    }
+
+    private fun place(p: Pinching, scale: Float, angle: Float, dx: Float, dy: Float, more: Float): Pair<PointF, PointF> {
+        val r = p.half * scale + more
+        val ox = (Math.cos(p.axis + angle) * r).toFloat()
+        val oy = (Math.sin(p.axis + angle) * r).toFloat()
+        val cx = p.centre.x + dx
+        val cy = p.centre.y + dy
+        fun inside(px: Float, py: Float) = at(px.coerceIn(edgeX(), width - edgeX()), py.coerceIn(edgeY(), height - edgeY()))
+        return inside(cx - ox, cy - oy) to inside(cx + ox, cy + oy)
+    }
+
+    private fun minSpan(): Float = if (Build.VERSION.SDK_INT >= 29) {
+        android.view.ViewConfiguration.get(this).scaledMinimumScalingSpan.toFloat()
+    } else {
+        170f * resources.displayMetrics.density
+    }
+
+    /** Without word from the PC the fingers are lifted. */
+    private fun watchPinch(p: Pinching) {
+        handler.postDelayed({
+            if (pinching !== p) return@postDelayed
+            if (SystemClock.uptimeMillis() - p.heardAt >= PAN_IDLE_MS) endPinch() else watchPinch(p)
+        }, PAN_IDLE_MS)
+    }
+
+    private fun endPinch() {
+        pinching ?: return
+        pinching = null
+        for (id in intArrayOf(PINCH_A, PINCH_B)) {
+            val f = finger(id)
+            f.ops.addLast(Op.Up(f.ops.lastOrNull()?.at ?: PointF(f.last.x, f.last.y)))
+        }
+        pump()
+    }
+
+    // ---- Right click ----
+
+    /**
+     * A right click does what a long press does, without its wait: the long
+     * press action of what's there, which an accessibility service may ask
+     * for. Where there's none to ask for (a game, a map, text: the place in
+     * it matters), a finger is held for Android's long press time.
+     */
+    private fun onLongPress(x: Float, y: Float) {
+        // One at a time: a finger lifted early to make way would be a tap.
+        if (pcFingerDown() || pinching != null || longHeld) return
+        if (scrolling) endScroll()
+        measure()
+        val p = px(x, y)
+        val started = SystemClock.uptimeMillis()
+        val node = runCatching { longPressable(p.x.toInt(), p.y.toInt(), started + LOOK_MS) }.getOrNull()
+        val found = SystemClock.uptimeMillis()
+        val done = node != null && runCatching { node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK) }.getOrDefault(false)
+        Log.i(TAG, "control: long press ${if (done) "at once, on ${node?.packageName}/${node?.className}" else "with a finger"}, " +
+            "looked ${found - started} ms, did it in ${SystemClock.uptimeMillis() - found} ms")
+        if (done) return
+        longHeld = true
+        val f = finger(LONG_FINGER)
+        f.ops.addLast(Op.Down(p))
+        pump()
+        handler.postDelayed({
+            longHeld = false
+            f.ops.addLast(Op.Up(p))
+            pump()
+        }, LONG_HOLD_MS + android.view.ViewConfiguration.getLongPressTimeout())
+    }
+
+    /** A right click's finger is down. */
+    private var longHeld = false
+
+    /** What a long press at ([x], [y]) would act on, if it can be asked to; null: not known by [until] either. */
+    private fun longPressable(x: Int, y: Int, until: Long): AccessibilityNodeInfo? {
+        val box = android.graphics.Rect()
+        val window = windows.sortedByDescending { it.layer }.firstOrNull {
+            it.getBoundsInScreen(box)
+            box.contains(x, y) && it.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
+        } ?: return null
+        var found: AccessibilityNodeInfo? = null
+        // Deepest first, the topmost of overlapping ones: the first that takes touches decides.
+        fun look(n: AccessibilityNodeInfo): Boolean {
+            if (SystemClock.uptimeMillis() > until) return true
+            n.getBoundsInScreen(box)
+            if (!box.contains(x, y) || !n.isVisibleToUser) return false
+            val children = (0 until n.childCount).mapNotNull { n.getChild(it) }
+            for (c in children.sortedByDescending { it.drawingOrder }) if (look(c)) return true
+            if (n.isEditable) return true
+            // (Web pages list the action without saying "long clickable".)
+            if (n.isLongClickable || AccessibilityNodeInfo.AccessibilityAction.ACTION_LONG_CLICK in n.actionList) {
+                found = n
+                return true
+            }
+            return n.isClickable
+        }
+        look(window.root ?: return null)
+        return found
     }
 
     /** Scrolling input just came: the finger lifts after [idle] ms without more. */
@@ -787,7 +977,7 @@ class ControlService : AccessibilityService() {
         // The longest any input in this gesture waited, for the timings log.
         var oldest = now
         for ((id, f) in fingers) {
-            val pan = id == SCROLL_FINGER && panning
+            val pan = (id == SCROLL_FINGER && panning) || id == PINCH_A || id == PINCH_B
             val current = f.stroke
             if (current == null) {
                 // Nothing held: moves and lifts left over belong to a touch that's gone.
@@ -896,7 +1086,7 @@ class ControlService : AccessibilityService() {
                 val now = SystemClock.uptimeMillis()
                 var back = 0
                 for ((id, f) in fingers) {
-                    val held = f.stroke != null && f.down && id != SCROLL_FINGER && now - f.heardAt < ACTIVE_MS
+                    val held = f.stroke != null && f.down && id < SCROLL_FINGER && now - f.heardAt < ACTIVE_MS
                     f.stroke = null
                     if (held && f.ops.firstOrNull() !is Op.Down) {
                         f.ops.addFirst(Op.Down(f.last))
@@ -906,6 +1096,7 @@ class ControlService : AccessibilityService() {
                     }
                 }
                 // A touchpad scroll or wheel steps: over (new ones start afresh).
+                pinching = null
                 if (scrolling) {
                     scrolling = false
                     panning = false

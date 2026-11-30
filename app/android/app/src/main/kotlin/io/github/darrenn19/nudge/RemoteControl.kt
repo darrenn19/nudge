@@ -260,6 +260,8 @@ class RemoteControl(
             4 -> s.text(String(m, 1, m.size - 1, Charsets.UTF_8))
             6 -> if (m.size >= 9) s.pan(frac(u16(1)), frac(u16(3)), s16(5) / 32767f, s16(7) / 32767f)
             7 -> s.panEnd()
+            25 -> if (m.size >= 5) s.longPress(frac(u16(1)), frac(u16(3)))
+            26 -> if (m.size >= 13) s.pinch(frac(u16(1)), frac(u16(3)), u16(5) / 1000f, s16(7) / 1000f, s16(9) / 100f, s16(11) / 100f)
             9 -> if (m.size >= 9) s.swipe(frac(u16(1)), frac(u16(3)), s16(5) / 100f, s16(7) / 100f)
         }
     }
