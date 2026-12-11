@@ -168,6 +168,15 @@
             android:noHistory="true"
             android:taskAffinity=""
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <!-- The "received" notification's Open / Show in folder: opens the
+             file or its folder in another app, with no window of its own. -->
+        <activity
+            android:name=".OpenReceivedActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <service
             android:name=".LatestTileService"
             android:exported="true"
@@ -211,6 +220,14 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/control_service" />
         </service>
+        <!-- Where the helper a computer started over USB debugging checks in
+             (ShellHelper): control with no accessibility switch. Only Android's
+             shell holds this permission, and the provider checks again. -->
+        <provider
+            android:name=".ShellProvider"
+            android:authorities="${applicationId}.helper"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
         <!-- Lets the "received" notification open the file in other apps. -->
         <provider
             android:name="androidx.core.content.FileProvider"

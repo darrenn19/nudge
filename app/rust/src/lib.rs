@@ -6,4 +6,5 @@ mod android_mirror;
 mod mirror;
 pub mod api;
 mod frb_generated;
+mod history;
 mod timer;

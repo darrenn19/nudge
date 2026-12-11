@@ -115,7 +115,12 @@ impl Impairment {
     /// delay, jitter, rate, queue, stall-every, stall, seed.
     pub fn parse(text: &str) -> Option<Self> {
         let mut out = Self::NONE;
-        for (i, part) in text.split(',').map(str::trim).filter(|p| !p.is_empty()).enumerate() {
+        for (i, part) in text
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .enumerate()
+        {
             let Some((key, value)) = part.split_once('=') else {
                 if i > 0 {
                     return None;
@@ -331,7 +336,15 @@ mod tests {
         let mut now = 0;
         for i in 0..n {
             now = i * gap;
-            sim.arrive(now, addr(), i.to_be_bytes().iter().copied().chain(std::iter::repeat_n(0, size - 8)).collect());
+            sim.arrive(
+                now,
+                addr(),
+                i.to_be_bytes()
+                    .iter()
+                    .copied()
+                    .chain(std::iter::repeat_n(0, size - 8))
+                    .collect(),
+            );
             while let Some((_, d)) = sim.take_due(now) {
                 out.push((u64::from_be_bytes(d[..8].try_into().unwrap()) * gap, now));
             }
@@ -355,7 +368,11 @@ mod tests {
 
     #[test]
     fn loss_comes_in_bursts_at_the_asked_rate() {
-        let cfg = Impairment { loss_percent: 5.0, burst: 5.0, ..Impairment::NONE };
+        let cfg = Impairment {
+            loss_percent: 5.0,
+            burst: 5.0,
+            ..Impairment::NONE
+        };
         let (sim, out) = run(cfg, 200_000, 100, 10);
         let lost = sim.stats.lost as f64 / 200_000.0 * 100.0;
         assert!((lost - 5.0).abs() < 0.5, "{lost}%");
@@ -377,7 +394,11 @@ mod tests {
     #[test]
     fn the_bottleneck_queues_then_drops() {
         // 1250-byte packets every 100 µs = ~100 Mbit/s into a 10 Mbit/s link.
-        let cfg = Impairment { rate_mbps: 10.0, queue_ms: 50.0, ..Impairment::NONE };
+        let cfg = Impairment {
+            rate_mbps: 10.0,
+            queue_ms: 50.0,
+            ..Impairment::NONE
+        };
         let (sim, out) = run(cfg, 10_000, 1222, 100);
         // Delivered at about the link's rate, the rest dropped.
         let span = out.last().unwrap().1 - out[0].1;
@@ -390,7 +411,11 @@ mod tests {
 
     #[test]
     fn stalls_hold_packets_then_let_them_through() {
-        let cfg = Impairment { stall_every_s: 0.5, stall_ms: 100.0, ..Impairment::NONE };
+        let cfg = Impairment {
+            stall_every_s: 0.5,
+            stall_ms: 100.0,
+            ..Impairment::NONE
+        };
         let (sim, out) = run(cfg, 50_000, 100, 100); // 5 s
         assert_eq!(out.len(), 50_000, "nothing lost");
         assert!(sim.stats.stalls >= 5, "{} stalls", sim.stats.stalls);
@@ -400,7 +425,11 @@ mod tests {
 
     #[test]
     fn delay_and_jitter_keep_order() {
-        let cfg = Impairment { delay_ms: 5.0, jitter_ms: 3.0, ..Impairment::NONE };
+        let cfg = Impairment {
+            delay_ms: 5.0,
+            jitter_ms: 3.0,
+            ..Impairment::NONE
+        };
         let (_, out) = run(cfg, 10_000, 100, 500);
         assert!(out.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1));
         assert!(out.iter().all(|(a, b)| b - a >= 5_000));

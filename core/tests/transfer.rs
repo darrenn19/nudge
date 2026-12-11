@@ -215,3 +215,42 @@ async fn dropped_connection_keeps_partial_file_only() {
     assert!(!dst_dir.path().join("cut.bin").exists());
     assert!(dst_dir.path().join("cut.bin.nudgepart").exists());
 }
+
+#[tokio::test]
+async fn too_big_for_the_disk_is_refused_up_front() {
+    let dst_dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let dst = dst_dir.path().to_path_buf();
+    let receiver = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        receive_file(&mut stream, &dst, None).await
+    });
+
+    // No disk has an exabyte free.
+    let size = 1 << 60;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let offer = Offer {
+        name: "huge.bin".into(),
+        size,
+        modified: 0,
+        batch: nudge_core::protocol::Batch::single(size),
+        pack: false,
+    };
+    offer.write_to(&mut stream).await.unwrap();
+    let reply = Response::read_from(&mut stream).await.unwrap();
+    assert!(
+        matches!(reply, Response::NoSpace { needed, .. } if needed == size),
+        "got {reply:?}"
+    );
+
+    let err = receiver.await.unwrap().unwrap_err();
+    assert!(matches!(err, Error::NoSpace { .. }), "got {err:?}");
+    assert!(
+        err.for_people().starts_with("Not enough space"),
+        "{}",
+        err.for_people()
+    );
+    // Nothing was started on disk.
+    assert_eq!(std::fs::read_dir(dst_dir.path()).unwrap().count(), 0);
+}

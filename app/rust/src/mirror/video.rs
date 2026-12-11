@@ -805,6 +805,7 @@ const MENU_STOP: usize = 0x50;
 const MENU_EDIT_GAME: usize = 0x60;
 const MENU_SHOW_KEYS: usize = 0x70;
 const MENU_RESET_SIZE: usize = 0x80;
+const MENU_HELPER: usize = 0x90;
 
 /// "...": the window's settings.
 /// A row of the phone-shaped window's own "..." menu (`super::chrome`).
@@ -849,6 +850,7 @@ pub(super) fn menu_items(hwnd: HWND) -> Vec<MenuItem> {
         item(MENU_ON_TOP, "Keep on top", "", on_top, true),
         item(MENU_RESET_SIZE, "Reset size", "", false, false),
         item(MENU_AUDIO, "Phone audio on this PC", "", audio, true),
+        item(MENU_HELPER, "Control over USB debugging", "", super::settings::get().helper, false),
     ];
     if let Some(name) = audio.then(super::audio::stays).flatten() {
         v.push(MenuItem { enabled: false, note: true, ..item(0, &format!("Playing on the phone's {name}"), "", false, false) });
@@ -873,6 +875,10 @@ pub(super) fn menu_choose(hwnd: HWND, id: usize) {
             }
             MENU_AUDIO => super::audio::set_wanted(!super::audio::wanted()),
             MENU_RESET_SIZE => reset_size(hwnd),
+            MENU_HELPER => {
+                super::settings::change(|s| s.helper = !s.helper);
+                super::helper::ensure();
+            }
             MENU_STOP => {
                 let _ = DestroyWindow(hwnd);
             }
@@ -905,6 +911,8 @@ fn more_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING | check(on_top), MENU_ON_TOP, w!("Keep on top"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING | check(audio), MENU_AUDIO, w!("Play phone audio on this PC"));
+        let helper = super::settings::get().helper;
+        let _ = AppendMenuW(menu, MF_STRING | check(helper), MENU_HELPER, w!("Control over USB debugging"));
         // Shown, not chosen: why the sound isn't here.
         let stays: Option<Vec<u16>> = audio
             .then(super::audio::stays)

@@ -51,6 +51,8 @@
 //!
 //! All integers are big-endian.
 
+use std::net::IpAddr;
+
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::pairing::SPAKE_MSG_LEN;
@@ -93,6 +95,8 @@ const KIND_CANCEL: u8 = 10;
 const KIND_MIRROR: u8 = 11;
 /// Pair with a typed code (`PairDigits`).
 const KIND_PAIR_DIGITS: u8 = 12;
+/// Where a paired device can be reached (`Hello`). Older builds refuse it.
+const KIND_HELLO: u8 = 14;
 
 /// Header that opens every connection.
 fn put_header(buf: &mut Vec<u8>, kind: u8) {
@@ -173,6 +177,9 @@ pub enum Request {
     Cancel(Cancel),
     /// Mirror a screen: answered with a `MirrorReply`.
     Mirror(Mirror),
+    /// Swap what discovery would have said: answered with the same about
+    /// this device (no header).
+    Hello(Hello),
 }
 
 impl Request {
@@ -190,6 +197,7 @@ impl Request {
             KIND_CLIP => Ok(Self::Clip(Clip::read_body(r).await?)),
             KIND_CLIP_IMAGE => Ok(Self::ClipImage(ClipImage::read_body(r).await?)),
             KIND_CANCEL => Ok(Self::Cancel(Cancel::read_body(r).await?)),
+            KIND_HELLO => Ok(Self::Hello(Hello::read_body(r).await?)),
             KIND_LINK => match r.read_u8().await? {
                 1 => Ok(Self::Link(Link::Ask)),
                 2 => Ok(Self::Link(Link::Offer)),
@@ -203,6 +211,72 @@ impl Request {
             },
             _ => Err(Error::Protocol("unknown request kind")),
         }
+    }
+}
+
+/// What discovery would have told a paired device, for networks that block
+/// it: what this device is, and where it listens.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hello {
+    pub platform: String,
+    pub port: u16,
+    pub addrs: Vec<IpAddr>,
+}
+
+impl Hello {
+    /// Most addresses in one.
+    pub const MOST: usize = 8;
+
+    /// As a request (with the header).
+    pub async fn write_to<W: AsyncWrite + Unpin>(&self, w: &mut W) -> Result<()> {
+        let mut buf = Vec::new();
+        put_header(&mut buf, KIND_HELLO);
+        self.put(&mut buf);
+        w.write_all(&buf).await?;
+        w.flush().await?;
+        Ok(())
+    }
+
+    /// As the reply (no header).
+    pub async fn write_reply<W: AsyncWrite + Unpin>(&self, w: &mut W) -> Result<()> {
+        let mut buf = Vec::new();
+        self.put(&mut buf);
+        w.write_all(&buf).await?;
+        w.flush().await?;
+        Ok(())
+    }
+
+    fn put(&self, buf: &mut Vec<u8>) {
+        put_string(buf, truncate(&self.platform, 16));
+        buf.extend_from_slice(&self.port.to_be_bytes());
+        let n = self.addrs.len().min(Self::MOST);
+        buf.push(n as u8);
+        for ip in &self.addrs[..n] {
+            put_string(buf, &ip.to_string());
+        }
+    }
+
+    pub async fn read_body<R: AsyncRead + Unpin>(r: &mut R) -> Result<Self> {
+        let platform = read_string(r, 16, "platform too long").await?;
+        // Kept in a file with words separated by spaces.
+        if !platform.bytes().all(|b| b.is_ascii_lowercase()) {
+            return Err(Error::Protocol("bad platform"));
+        }
+        let port = r.read_u16().await?;
+        let n = usize::from(r.read_u8().await?);
+        if n > Self::MOST {
+            return Err(Error::Protocol("too many addresses"));
+        }
+        let mut addrs = Vec::with_capacity(n);
+        for _ in 0..n {
+            let ip = read_string(r, 64, "address too long").await?;
+            addrs.push(ip.parse().map_err(|_| Error::Protocol("bad address"))?);
+        }
+        Ok(Self {
+            platform,
+            port,
+            addrs,
+        })
     }
 }
 
@@ -752,6 +826,11 @@ pub enum Response {
     Approved,
     /// The receiver's user cancelled the send: don't send the rest.
     Cancelled,
+    /// The receiver hasn't room for the file (checked before any data).
+    NoSpace {
+        needed: u64,
+        free: u64,
+    },
 }
 
 const TAG_REJECT: u8 = 0;
@@ -764,6 +843,7 @@ const TAG_ASKING: u8 = 6;
 const TAG_HELD: u8 = 7;
 const TAG_APPROVED: u8 = 8;
 const TAG_CANCELLED: u8 = 9;
+const TAG_NO_SPACE: u8 = 10;
 
 impl Response {
     pub async fn write_to<W: AsyncWrite + Unpin>(&self, w: &mut W) -> Result<()> {
@@ -783,6 +863,13 @@ impl Response {
             Self::Held => w.write_u8(TAG_HELD).await?,
             Self::Approved => w.write_u8(TAG_APPROVED).await?,
             Self::Cancelled => w.write_u8(TAG_CANCELLED).await?,
+            Self::NoSpace { needed, free } => {
+                let mut buf = [0u8; 17];
+                buf[0] = TAG_NO_SPACE;
+                buf[1..9].copy_from_slice(&needed.to_be_bytes());
+                buf[9..].copy_from_slice(&free.to_be_bytes());
+                w.write_all(&buf).await?;
+            }
         }
         w.flush().await?;
         Ok(())
@@ -802,6 +889,10 @@ impl Response {
             TAG_HELD => Ok(Self::Held),
             TAG_APPROVED => Ok(Self::Approved),
             TAG_CANCELLED => Ok(Self::Cancelled),
+            TAG_NO_SPACE => Ok(Self::NoSpace {
+                needed: r.read_u64().await?,
+                free: r.read_u64().await?,
+            }),
             _ => Err(Error::Protocol("unknown response tag")),
         }
     }
@@ -944,6 +1035,11 @@ mod tests {
             Response::Held,
             Response::Approved,
             Response::Done,
+            Response::Cancelled,
+            Response::NoSpace {
+                needed: 5_000_000_000,
+                free: 1_200_000_000,
+            },
         ] {
             let mut buf = Vec::new();
             resp.write_to(&mut buf).await.unwrap();

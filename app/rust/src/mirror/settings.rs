@@ -19,11 +19,13 @@ pub(super) struct Settings {
     /// picture (`video::SEE_THROUGH`). Read when a window opens. On unless
     /// the file says `phone_frame=off`.
     pub phone_frame: bool,
+    /// Control through the helper on the phone (`super::helper`).
+    pub helper: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { game: false, fullscreen: false, on_top: false, audio: false, hide_keys: false, phone_frame: true }
+        Self { game: false, fullscreen: false, on_top: false, audio: false, hide_keys: false, phone_frame: true, helper: false }
     }
 }
 
@@ -51,6 +53,7 @@ fn load() -> Settings {
             "audio" => s.audio = on,
             "hide_keys" => s.hide_keys = on,
             "phone_frame" => s.phone_frame = on,
+            "helper" => s.helper = on,
             _ => {}
         }
     }
@@ -69,13 +72,14 @@ pub(super) fn change(f: impl FnOnce(&mut Settings)) {
     f(s);
     let on = |b: bool| if b { "on" } else { "off" };
     let text = format!(
-        "game={}\nfullscreen={}\non_top={}\naudio={}\nhide_keys={}\nphone_frame={}\n",
+        "game={}\nfullscreen={}\non_top={}\naudio={}\nhide_keys={}\nphone_frame={}\nhelper={}\n",
         on(s.game),
         on(s.fullscreen),
         on(s.on_top),
         on(s.audio),
         on(s.hide_keys),
-        on(s.phone_frame)
+        on(s.phone_frame),
+        on(s.helper)
     );
     let Some(dir) = dir() else { return };
     let _ = std::fs::create_dir_all(&dir);

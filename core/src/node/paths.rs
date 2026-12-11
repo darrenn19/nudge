@@ -101,6 +101,7 @@ impl Shared {
             let extra = state.extra.get(fp).cloned().unwrap_or_default();
             ips.extend(extra.iter().copied());
             ips.extend(state.learned.get(fp).copied());
+            ips.extend(state.known.get(fp).into_iter().flatten().copied());
             (ips, port, extra)
         };
         let mut seen = std::collections::HashSet::new();

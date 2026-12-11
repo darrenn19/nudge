@@ -905,6 +905,7 @@ dependencies = [
  "httparse",
  "if-addrs",
  "ipconfig",
+ "libc",
  "log",
  "mdns-sd",
  "rcgen",

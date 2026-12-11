@@ -60,6 +60,9 @@ All integers are big-endian. Every connection starts with a header:
 | 7 | Held (all there, kept until the user answers) | none |
 | 8 | Approved (the user said yes; the reply to `AwaitAnswer`) | none |
 | 9 | Cancelled (the receiver's user stopped the send) | none |
+| 10 | No space (the receiver's disk hasn't room; sent instead of Accept, before any data) | u64 needed, u64 free (bytes) |
+
+**Free space.** Before Accept, the receiver checks the disk holding its download folder: it needs what's still to come of the file (nothing for a resume on Windows, which reserved the whole file when it started), twice the size for a pack (the pack, then its files), plus 32 MB kept free. Short of that it replies No space and keeps nothing. Where the OS won't say, it doesn't check.
 
 **3. Data** (sender → receiver): the file from `offset` to `size`, in chunks of `CHUNK_SIZE` = 4 MiB (4,194,304 bytes; the last may be shorter). Each chunk is its raw bytes followed by the 32-byte BLAKE3 hash of those bytes. Chunk boundaries are fixed multiples of `CHUNK_SIZE` from the start of the file. An empty file has no chunks.
 
@@ -180,7 +183,7 @@ A chunk's hash is appended only after it passed its check **and** the data file 
 - **v2:** BLAKE3 hash after every 4 MiB chunk.
 - **v3:** `Offer` carries the file's modified time; receivers resume interrupted transfers.
 - **v4:** connections start with a header carrying a request kind; adds QR pairing (`PairRequest` / `PairReply`).
-- **v7:** cancelling: `Cancel` (kind 10) and the Cancelled response (tag 9). Later, without a version bump: screen mirroring (`Mirror`, kind 11), which older v7 builds refuse.
+- **v7:** cancelling: `Cancel` (kind 10) and the Cancelled response (tag 9). Later, without a version bump: screen mirroring (`Mirror`, kind 11), which older v7 builds refuse. Also within v7: the No space response (tag 10); an older sender reads it as an unknown response and fails that file.
 
 ## Receiver file handling
 - Writes to `<name>.nudgepart` (preallocated to `size`) plus `<name>.nudgemeta`; on completion the data file is renamed to `<name>` and the meta file deleted. A failed transfer leaves both for resume.
@@ -234,3 +237,7 @@ Code: `core/src/node/web.rs`, page: `core/src/node/web_page.html`. For people wi
 Set up over a TLS connection the two devices already have. Each side sends a hello: `NURT`, version u8 (1), nonce [16] (chosen by the side that asks; echoed by the other), UDP port u16, count u8, then that many IPv4 addresses. Keys: TLS exporter, label `EXPORTER-nudge-realtime-1`, context = nonce, 68 bytes: key for asker→asked [32], key for asked→asker [32], session tag u32.
 
 UDP packets: `0xA7`, session tag u32, sequence u64 (the AES-256-GCM nonce; the 13 bytes are authenticated), encrypted message, 16-byte tag. Messages (big-endian): see `core/src/realtime/wire.rs` (ping, pong, fragment, NACK, keyframe request, bye, and ADDRS: count u8 + IPv4s, each side's addresses, sent every second and at once when its networks change, so new networks become paths mid-session). Closing the TLS connection ends the session.
+
+## Where a device is (kind 14, Hello)
+
+Paired, connected devices only; older builds refuse it. Request body and reply are the same: platform (u16 length + lowercase ASCII, at most 16 bytes), listening port (u16), address count (u8, at most 8), then each address as text (u16 length + UTF-8). It's what discovery would have said, for networks that block it. Sent after a Status exchange, once per set of own addresses. The addresses join the ones remembered for that device (8, the one that worked last first); connecting still checks its certificate.

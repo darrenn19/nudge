@@ -7,10 +7,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
-import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.FileProvider
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -21,6 +19,8 @@ object Notifications {
      * first settings forever, and "ready" was made at a louder level.
      */
     private const val READY = "service"
+    /** For Settings: where the user hides the background notification. */
+    const val SERVICE_CHANNEL = READY
     private const val OFFERS = "offers"
     private const val TRANSFERS = "transfers"
     private const val RECEIVED = "received"
@@ -40,8 +40,11 @@ object Notifications {
     fun createChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(NotificationManager::class.java)
-        // Old channels: the louder "ready" one and the removed mirror spike's.
-        for (old in listOf("ready", "mirror_spike")) runCatching { manager.deleteNotificationChannel(old) }
+        // Old channels: the louder "ready" one, the removed mirror spike's,
+        // and "service_hidden" (tried 2026-12-01: a channel the app creates
+        // switched off is raised to "low" once a foreground service uses it;
+        // only the user's own switch hides the notification for good).
+        for (old in listOf("ready", "mirror_spike", "service_hidden")) runCatching { manager.deleteNotificationChannel(old) }
         manager.createNotificationChannels(
             listOf(
                 // Minimised: no status bar icon or sound, just a line at the
@@ -68,11 +71,29 @@ object Notifications {
             .setShowWhen(false)
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            // Android 12+ may hold it back a while: without this, having an
+            // action makes it show at once, every time Nudge is restarted.
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
             .setContentIntent(openApp(context))
             // Android won't let Nudge read the clipboard in the background:
             // one tap here sends it (see ClipActivity).
             .addAction(0, "Send clipboard", sendClipboard(context))
+            // Android raises a service's channel to "low" whatever the app
+            // asks for; only the user can switch it off. Nudge keeps running.
+            .apply { if (Build.VERSION.SDK_INT >= 26) addAction(0, "Hide for good", channelSettings(context)) }
             .build()
+
+    /** Where the user can switch the background notification off. */
+    @androidx.annotation.RequiresApi(26)
+    private fun channelSettings(context: Context): PendingIntent = PendingIntent.getActivity(
+        context,
+        4,
+        Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+            .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, READY)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        PendingIntent.FLAG_IMMUTABLE,
+    )
 
     private fun sendClipboard(context: Context): PendingIntent = PendingIntent.getActivity(
         context,
@@ -108,14 +129,22 @@ object Notifications {
 
     private const val CANCEL_REQUEST = 1900
 
-    /** "Received photo.jpg from Laptop", with an action that opens the file. */
     /**
-     * [title] names what came ("photo.jpg", or for several files at once
-     * "Trip" or "37 files"); [file] is the file, or the folder they went in.
+     * "Received photo.jpg from Laptop". Tapping it (or "Open") opens the
+     * file in its viewer; "Show in folder" opens where it went. [title]
+     * names what came ("photo.jpg", or for several files at once "Trip" or
+     * "37 files"); [file] is the file, or the folder they went in (opened in
+     * the files app). Neither opens Nudge (`OpenReceivedActivity`).
      */
     fun received(context: Context, file: File, from: String, title: String = file.name) {
-        // Viewer apps open files, not folders: a folder opens Nudge.
-        val open = if (file.isDirectory) null else openFile(context, file)
+        val id = nextId.getAndIncrement()
+        fun action(folder: Boolean) = PendingIntent.getActivity(
+            context,
+            id * 2 + if (folder) 1 else 0,
+            OpenReceivedActivity.intent(context, file, id, folder),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val open = action(folder = false)
         val notification = NotificationCompat.Builder(context, RECEIVED)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Received $title")
@@ -125,10 +154,11 @@ object Notifications {
             // On the lock screen: no file or device names until unlocked.
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(lockScreen(context, RECEIVED, "File received"))
-            .setContentIntent(open ?: openApp(context))
-            .apply { open?.let { addAction(0, "Open", it) } }
+            .setContentIntent(open)
+            .addAction(0, if (file.isDirectory) "Open folder" else "Open", open)
+            .apply { if (!file.isDirectory) addAction(0, "Show in folder", action(folder = true)) }
             .build()
-        notify(context, nextId.getAndIncrement(), notification)
+        notify(context, id, notification)
     }
 
     /**
@@ -204,7 +234,7 @@ object Notifications {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         // Control needs Nudge's Accessibility switch: one tap away from here.
-        val allowControl = if (ControlService.instance == null) {
+        val allowControl = if (ControlService.instance == null && !ShellControl.connected) {
             PendingIntent.getActivity(
                 context,
                 CONTROL_SETUP_ID + 1,
@@ -248,14 +278,20 @@ object Notifications {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val who = with ?: "Your computer"
+        val stuck = ControlService.stuck(context)
         return NotificationCompat.Builder(context, OFFERS)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Let $who control this phone?")
-            .setContentText("Turn on Nudge in Accessibility settings")
+            .setContentText(if (stuck) "Turn Nudge off and on again in Accessibility settings" else "Turn on Nudge in Accessibility settings")
             .setStyle(
                 NotificationCompat.BigTextStyle().bigText(
-                    "$who is trying to tap and type on this phone. To allow it, turn on Nudge in " +
-                        "Accessibility settings. Nudge only uses it while you share your screen.",
+                    if (stuck) {
+                        "Nudge's switch is on, but Android hasn't started it (an update can do that). " +
+                            "Turn Nudge off and on again in Accessibility settings."
+                    } else {
+                        "$who is trying to tap and type on this phone. To allow it, turn on Nudge in " +
+                            "Accessibility settings. Nudge only uses it while you share your screen."
+                    },
                 ),
             )
             .setAutoCancel(true)
@@ -361,20 +397,4 @@ object Notifications {
         Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
-
-    private fun openFile(context: Context, file: File): PendingIntent? {
-        val uri = runCatching {
-            FileProvider.getUriForFile(context, "${context.packageName}.files", file)
-        }.getOrNull() ?: return null
-        val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
-        val view = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, type)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        return PendingIntent.getActivity(
-            context,
-            file.path.hashCode(),
-            view,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-    }
 }

@@ -132,7 +132,7 @@ async fn discover_pair_and_send() {
         _ => None,
     })
     .await;
-    assert!(error.contains("not trusted"), "{error}");
+    assert!(error.contains("Not paired"), "{error}");
 
     // Laptop shows a code; phone scans it.
     let code = laptop.node.start_pairing().qr;

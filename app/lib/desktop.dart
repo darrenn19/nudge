@@ -75,7 +75,8 @@ Future<void> showWindow() async {
   await windowManager.focus();
 }
 
-/// "Received photo.jpg from Phone"; clicking opens the file.
+/// "Received photo.jpg from Phone"; clicking (or "Open") opens the file,
+/// "Show in folder" opens Explorer with it selected.
 /// [name] is what came: a file's name, or for several files sent together
 /// "Trip" or "37 files" ([path] is then the folder they went in).
 Future<void> showReceivedToast({
@@ -87,12 +88,15 @@ Future<void> showReceivedToast({
   final toast = LocalNotification(
     title: 'Received $name',
     body: from.isEmpty ? 'Saved to Downloads' : 'From $from',
-    actions: [LocalNotificationAction(text: 'Open')],
+    actions: [
+      LocalNotificationAction(text: 'Open'),
+      LocalNotificationAction(text: 'Show in folder'),
+    ],
   );
   void open() => unawaited(OpenFilex.open(path));
   toast
     ..onClick = open
-    ..onClickAction = (_) => open();
+    ..onClickAction = (i) => i == 1 ? showInFolder(path) : open();
   try {
     await _toasts();
     await toast.show();
@@ -228,4 +232,21 @@ class Tray with WindowListener {
   /// next build.
   @override
   void onWindowClose() => unawaited(kDebugMode ? _quit() : windowManager.hide());
+}
+
+/// Explorer, with [path] selected (a folder: opened).
+void showInFolder(String path) {
+  if (!Platform.isWindows) return;
+  if (FileSystemEntity.isDirectorySync(path)) {
+    unawaited(OpenFilex.open(path));
+    return;
+  }
+  // Separate arguments: Dart quotes the path ("/select, "C: b.txt""),
+  // which Explorer reads; quotes inside one argument would be escaped.
+  unawaited(
+    Process.start('explorer.exe', ['/select,', path]).then<void>(
+      (_) {},
+      onError: (Object _) => OpenFilex.open(File(path).parent.path),
+    ),
+  );
 }

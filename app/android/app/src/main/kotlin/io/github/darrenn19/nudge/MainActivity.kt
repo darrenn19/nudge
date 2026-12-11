@@ -298,16 +298,23 @@ class MainActivity : FlutterActivity() {
      * usual Wi-Fi.
      */
     private fun askForDirectLink() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || Hotspot.allowed(this)) return
         val prefs = getSharedPreferences("nudge", MODE_PRIVATE)
-        if (prefs.getBoolean("askedDirectLink", false)) return
-        prefs.edit().putBoolean("askedDirectLink", true).apply()
-        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            Manifest.permission.NEARBY_WIFI_DEVICES
-        } else {
-            Manifest.permission.ACCESS_FINE_LOCATION
+        val wanted = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !Hotspot.allowed(this@MainActivity) &&
+                !prefs.getBoolean("askedDirectLink", false)
+            ) {
+                add(
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        Manifest.permission.NEARBY_WIFI_DEVICES
+                    } else {
+                        Manifest.permission.ACCESS_FINE_LOCATION
+                    },
+                )
+            }
         }
-        requestPermissions(arrayOf(permission), 2)
+        if (wanted.isEmpty()) return
+        prefs.edit().putBoolean("askedDirectLink", true).apply()
+        requestPermissions(wanted.toTypedArray(), 2)
     }
 
     /**

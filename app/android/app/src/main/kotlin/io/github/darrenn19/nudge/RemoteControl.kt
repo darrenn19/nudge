@@ -10,7 +10,7 @@ import kotlin.concurrent.thread
 /**
  * The PC's input during one mirroring session where this phone shares its
  * screen: read from the session ([Core.mirrorInput]) and handed to
- * [ControlService], which carries it out.
+ * [ShellControl] or [ControlService], which carry it out.
  *
  * The PC hears whether control works ([Core.mirrorControlStatus]) once it
  * has sent something (so a PC that doesn't know about control never gets a
@@ -142,6 +142,7 @@ class RemoteControl(
             ControlService.watching = false
             ControlService.instance?.onFrontFixed = null
             ControlService.instance?.release()
+            if (ShellControl.connected) ShellControl.release()
             Notifications.cancel(context, Notifications.CONTROL_SETUP_ID)
         }
     }
@@ -150,32 +151,58 @@ class RemoteControl(
         stopped = true
     }
 
+    private val screens = Front(context)
+
+    /** The app in front and whether its screen turns, when only the helper is there to say. */
+    private var shellApp: ControlService.App? = null
+    private var shellFixed: Boolean? = null
+
+    private fun checkFront() {
+        val (pkg, cls) = ShellControl.front() ?: return
+        if (pkg == context.packageName) return
+        val fixed = screens.fixed(pkg, cls) ?: screens.mainFixed(pkg) ?: false
+        if (pkg == shellApp?.id && fixed == shellFixed) return
+        if (pkg != shellApp?.id) shellApp = ControlService.App(pkg, screens.label(pkg))
+        shellFixed = fixed
+        onFixed(fixed)
+    }
+
     private fun loop() {
+        var by: ControlTarget? = null
         while (!stopped) {
             val m = Core.mirrorInput(session, WAIT_MS)
             if (m != null && m.isEmpty()) return // the session ended
             val service = ControlService.instance
+            // The helper first: it needs no switch, and plays touches as they come.
+            val target: ControlTarget? = if (ShellControl.connected) ShellControl else service
+            if (target !== by) {
+                // Nothing stays held by the one that's no longer used.
+                if (by !== service || service != null) runCatching { by?.release() }
+                by = target
+                Log.i(TAG, "control: by ${if (target === ShellControl) "the helper" else if (target != null) "the accessibility service" else "nothing"}")
+            }
             // Whether the app in front may be turned: told at once by the
             // service (an app opening), and checked here (the service
             // turned on mid-session).
             if (service != null && service.onFrontFixed == null) service.onFrontFixed = onFixed
             val now = System.nanoTime()
-            if (service != null && now - lastFrontCheck > 300_000_000L) {
+            if (now - lastFrontCheck > 300_000_000L) {
                 lastFrontCheck = now
-                android.os.Handler(android.os.Looper.getMainLooper()).post { service.checkFront() }
+                if (service != null) android.os.Handler(android.os.Looper.getMainLooper()).post { service.checkFront() }
+                else if (target != null) checkFront()
             }
             tellPlaying()
             if (m != null && told == 0) told = -1 // heard from the PC: it can be told now
-            if (told != 0) status(service)
+            if (told != 0) status(target)
             // The PC keeps game controls per app: it hears which is in front.
-            val app = service?.frontApp
+            val app = if (service != null) service.frontApp else shellApp
             if (told != 0 && app != null && app != toldApp) {
                 toldApp = app
                 Core.mirrorApp(session, app.id, app.name)
                 Log.i(TAG, "control: in front: ${app.name} (${app.id})")
             }
             if (m == null) {
-                service?.liftIfQuiet(HOLD_TIMEOUT_MS)
+                target?.liftIfQuiet(HOLD_TIMEOUT_MS)
                 continue
             }
             // The PC's mode is about the picture: it counts with control off too.
@@ -217,16 +244,16 @@ class RemoteControl(
                 runCatching { audio?.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, way, android.media.AudioManager.FLAG_SHOW_UI) }
                 continue
             }
-            if (service == null) {
+            if (target == null) {
                 askToTurnOn()
                 continue
             }
-            handle(service, m)
+            handle(target, m)
         }
     }
 
-    private fun status(service: ControlService?) {
-        val now = if (service != null) READY else NEEDS_SETUP
+    private fun status(target: ControlTarget?) {
+        val now = if (target != null) READY else NEEDS_SETUP
         if (now == told) return
         told = now
         Core.mirrorControlStatus(session, now)
@@ -238,7 +265,7 @@ class RemoteControl(
     private fun askToTurnOn() {
         if (asked) return
         asked = true
-        Log.i(TAG, "control: the PC wants control; Accessibility switch is off")
+        Log.i(TAG, "control: the PC wants control; Accessibility switch is ${if (ControlService.stuck(context)) "on, but Android hasn't connected it" else "off"}")
         Notifications.notify(context, Notifications.CONTROL_SETUP_ID, Notifications.controlSetup(context, device))
         // Straight to the switch where Android allows it (Nudge may draw over
         // other apps, which lets it open a screen from the background).
@@ -249,7 +276,7 @@ class RemoteControl(
         }
     }
 
-    private fun handle(s: ControlService, m: ByteArray) {
+    private fun handle(s: ControlTarget, m: ByteArray) {
         fun u16(i: Int) = ((m[i].toInt() and 0xFF) shl 8) or (m[i + 1].toInt() and 0xFF)
         fun s16(i: Int) = u16(i).toShort().toInt()
         fun frac(v: Int) = v / 65535f

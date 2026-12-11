@@ -264,6 +264,18 @@ pub extern "system" fn Java_io_github_darrenn19_nudge_Core_setScreenLocked<'l>(
     }
 }
 
+/// Screen off or on: see `Node::set_asleep`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_darrenn19_nudge_Core_setAsleep<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    asleep: jboolean,
+) {
+    if let Some(c) = core() {
+        c.node.set_asleep(asleep != 0);
+    }
+}
+
 /// "usual", "ask" or "refuse": see `NudgeApp::set_receiving`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_darrenn19_nudge_Core_setReceiving<'l>(

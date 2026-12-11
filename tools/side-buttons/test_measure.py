@@ -16,7 +16,7 @@ W, H = 420, 900  # the drawn body
 PAD = 60
 
 
-def phone(buttons, back=False, cutout=False, bg=(245, 245, 247), split_rocker=False):
+def phone(buttons, back=False, cutout=False, bg=(245, 245, 247), split_rocker=False, flush=()):
     """A dark rounded phone on a plain background (or transparent), with
     buttons as (edge as seen from the front, from, to) proud of its sides."""
     size = (W + 2 * PAD, H + 2 * PAD)
@@ -31,6 +31,9 @@ def phone(buttons, back=False, cutout=False, bg=(245, 245, 247), split_rocker=Fa
         if split_rocker:  # a hairline across the middle, as between volume keys
             m = (y0 + y1) / 2
             d.rectangle([x0, m, x1, m + 1], fill=bg + (255,) if not cutout else (0, 0, 0, 0))
+    for a, b in flush:  # a key level with the right side: a small gap cut in at each end
+        for y in (PAD + a * (H - 1), PAD + b * (H - 1) - 3):
+            d.rectangle([PAD + W - 3, y, PAD + W, y + 3], fill=bg + (255,))
     return img
 
 
@@ -59,6 +62,13 @@ class MeasureTest(unittest.TestCase):
     def test_a_split_rocker_is_one_button(self):
         rocker = [("right", 0.2, 0.36)]
         self.check(phone(rocker, split_rocker=True), rocker)
+
+    def test_a_flush_key_is_found_by_its_end_gaps(self):
+        img = phone([("right", 0.16, 0.28)], flush=[(0.34, 0.44)])
+        found, _ = measure.measure(img)
+        self.assertEqual([(b.flush) for b in found], [False, True], found)
+        self.assertAlmostEqual(found[1].start, 0.34, delta=0.006)
+        self.assertAlmostEqual(found[1].end, 0.44, delta=0.006)
 
     def test_no_buttons(self):
         self.check(phone([]), [])

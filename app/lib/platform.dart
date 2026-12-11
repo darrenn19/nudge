@@ -279,6 +279,33 @@ Future<InstantClipboard?> instantClipboard() async {
   );
 }
 
+/// Android: whether each of Nudge's permissions is allowed, by key
+/// ("notifications", "camera", ...): true, false, or null when Android
+/// doesn't say. Only what this phone has is listed. See Permissions.kt.
+Future<Map<String, bool?>> permissions() async {
+  if (!Platform.isAndroid) return const {};
+  final list = await _channel.invokeListMethod<Map<Object?, Object?>>('permissions') ?? const [];
+  return {
+    for (final m in list)
+      m['key'] as String: switch (m['status']) {
+        'on' => true,
+        'off' => false,
+        _ => null,
+      },
+  };
+}
+
+/// Android: the settings page where permission [key] is turned on or off.
+Future<void> openPermission(String key) async {
+  if (Platform.isAndroid) await _channel.invokeMethod('openPermission', {'key': key});
+}
+
+/// Android: this build's version ("0.1.0"); empty elsewhere.
+Future<String> appVersion() async {
+  if (!Platform.isAndroid) return '';
+  return await _channel.invokeMethod<String>('appVersion') ?? '';
+}
+
 /// Android: Accessibility settings, with Nudge's entry highlighted.
 Future<void> openAccessibilitySettings() async {
   if (Platform.isAndroid) await _channel.invokeMethod('openAccessibilitySettings');

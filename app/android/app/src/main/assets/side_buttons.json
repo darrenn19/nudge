@@ -11,6 +11,151 @@
         { "button": "volume", "edge": "right", "from": 0.215, "to": 0.385 },
         { "button": "power", "edge": "right", "from": 0.425, "to": 0.51 }
       ]
+    },
+    {
+      "name": "Galaxy A54 5G",
+      "devices": ["a54x"],
+      "models": ["SM-A546", "SCG21", "SC-53D"],
+      "source": "Samsung UK newsroom press image (front and back, both edges agree; 2026-11-30)",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.253, "to": 0.379 },
+        { "button": "power", "edge": "right", "from": 0.425, "to": 0.488 }
+      ]
+    },
+    {
+      "name": "Galaxy S24+",
+      "models": ["SM-S926"],
+      "source": "Samsung US newsroom press render, measured with tools/side-buttons (2026-12-03); front and back agree",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.182, "to": 0.307 },
+        { "button": "power", "edge": "right", "from": 0.367, "to": 0.436 }
+      ]
+    },
+    {
+      "name": "Galaxy S24 Ultra",
+      "models": ["SM-S928"],
+      "source": "Samsung US newsroom press render, measured with tools/side-buttons (2026-12-03); front only",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.19, "to": 0.319 },
+        { "button": "power", "edge": "right", "from": 0.378, "to": 0.445 }
+      ]
+    },
+    {
+      "name": "Galaxy S25 FE",
+      "models": ["SM-S731"],
+      "source": "Samsung US newsroom press render, measured with tools/side-buttons (2026-12-03); front and back agree",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.178, "to": 0.301 },
+        { "button": "power", "edge": "right", "from": 0.36, "to": 0.428 }
+      ]
+    },
+    {
+      "name": "Galaxy S23 FE",
+      "models": ["SM-S711"],
+      "source": "Samsung US newsroom press render, measured with tools/side-buttons (2026-12-03); front and back agree",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.174, "to": 0.301 },
+        { "button": "power", "edge": "right", "from": 0.361, "to": 0.431 }
+      ]
+    },
+    {
+      "name": "Galaxy S22",
+      "models": ["SM-S901"],
+      "source": "Samsung US newsroom press render, measured with tools/side-buttons (2026-12-03); two renders, front and back, all agree",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.255, "to": 0.381 },
+        { "button": "power", "edge": "right", "from": 0.432, "to": 0.498 }
+      ]
+    },
+    {
+      "name": "Galaxy S21 FE",
+      "models": ["SM-G990"],
+      "source": "Samsung US newsroom press render, measured with tools/side-buttons (2026-12-03); front and back within 0.013, averaged",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.184, "to": 0.308 },
+        { "button": "power", "edge": "right", "from": 0.373, "to": 0.434 }
+      ]
+    },
+    {
+      "name": "Galaxy S20 FE",
+      "models": ["SM-G780", "SM-G781"],
+      "source": "Samsung US newsroom press render, measured with tools/side-buttons (2026-12-03); front only",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.188, "to": 0.317 },
+        { "button": "power", "edge": "right", "from": 0.382, "to": 0.443 }
+      ]
+    },
+    {
+      "name": "Galaxy Note20 Ultra",
+      "models": ["SM-N985", "SM-N986"],
+      "source": "Samsung US newsroom press render, measured with tools/side-buttons (2026-12-03); front and back agree",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.205, "to": 0.32 },
+        { "button": "power", "edge": "right", "from": 0.376, "to": 0.435 }
+      ]
+    },
+    {
+      "name": "Galaxy A53 5G",
+      "models": ["SM-A536"],
+      "source": "Samsung US newsroom press render, measured with tools/side-buttons (2026-12-03); front and back agree",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.253, "to": 0.383 },
+        { "button": "power", "edge": "right", "from": 0.432, "to": 0.493 }
+      ]
+    },
+    {
+      "name": "Galaxy A35 5G",
+      "models": ["SM-A356"],
+      "source": "Samsung US newsroom press render, measured with tools/side-buttons (2026-12-03); both keys on the raised 'Key Island' (0.131-0.462), each measured where it stands proud of it",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.176, "to": 0.299 },
+        { "button": "power", "edge": "right", "from": 0.356, "to": 0.416 }
+      ]
+    },
+    {
+      "name": "Galaxy A32 5G",
+      "models": ["SM-A326"],
+      "source": "Samsung US newsroom press render, measured with tools/side-buttons (2026-12-03); power key is the flush fingerprint key, measured between the notches at its ends",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.147, "to": 0.274 },
+        { "button": "power", "edge": "right", "from": 0.343, "to": 0.444 }
+      ]
+    },
+    {
+      "name": "Galaxy A23 5G",
+      "models": ["SM-A236"],
+      "source": "Samsung US newsroom press render, measured with tools/side-buttons (2026-12-03); front and back agree; power key flush (fingerprint), measured between its end notches",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.155, "to": 0.281 },
+        { "button": "power", "edge": "right", "from": 0.34, "to": 0.436 }
+      ]
+    },
+    {
+      "name": "Galaxy A13 5G",
+      "models": ["SM-A136"],
+      "source": "Samsung US newsroom press render, measured with tools/side-buttons (2026-12-03); front and back agree; power key flush (fingerprint), measured between its end notches",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.158, "to": 0.284 },
+        { "button": "power", "edge": "right", "from": 0.35, "to": 0.448 }
+      ]
+    },
+    {
+      "name": "Galaxy A12",
+      "models": ["SM-A125"],
+      "source": "Samsung US newsroom press render, measured with tools/side-buttons (2026-12-03); front only; power key flush (fingerprint), measured between its end notches",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.157, "to": 0.283 },
+        { "button": "power", "edge": "right", "from": 0.34, "to": 0.442 }
+      ]
+    },
+    {
+      "name": "Galaxy A03s",
+      "models": ["SM-A037"],
+      "source": "Samsung US newsroom press render, measured with tools/side-buttons (2026-12-03); power key flush (fingerprint), measured between its end notches; front and back differ by 0.02, averaged",
+      "buttons": [
+        { "button": "volume", "edge": "right", "from": 0.195, "to": 0.323 },
+        { "button": "power", "edge": "right", "from": 0.382, "to": 0.479 }
+      ]
     }
   ]
 }

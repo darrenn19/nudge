@@ -28,7 +28,7 @@ use crate::link::{self, LinkKind, LocalNet, Speeds};
 use crate::pack::{self, PACK_FILE_MAX, PACK_MAX_BYTES, PACK_MAX_FILES, PACK_MIN_FILES, Pack};
 use crate::pairing::{self, CODE_LIFETIME, PairingCode};
 use crate::protocol::{
-    AwaitAnswer, Batch, Cancel as CancelSend, Clip, ClipImage, MirrorReply, Offer, PairAsk,
+    AwaitAnswer, Batch, Cancel as CancelSend, Clip, ClipImage, Hello, MirrorReply, Offer, PairAsk,
     PairDigits, PairDigitsReply, PairReply, PairRequest, Request, Response, Status,
 };
 use crate::transfer::{
@@ -567,6 +567,11 @@ struct Shared {
     /// This phone is plugged into a computer with tethering off (the app
     /// says; see `Node::set_cable_unused`).
     cable_unused: std::sync::atomic::AtomicBool,
+    /// Check on paired devices at the next look (`network_loop`).
+    check_soon: std::sync::atomic::AtomicBool,
+    /// See `Node::set_asleep`.
+    asleep: std::sync::atomic::AtomicBool,
+    woken: tokio::sync::Notify,
     /// Asks nearby devices to say they're here; set once discovery runs.
     refresher: std::sync::OnceLock<Refresher>,
     /// Screen mirroring: questions and sessions running.
@@ -680,6 +685,14 @@ struct State {
     /// Where each paired device last connected to us from: an address
     /// that works, even if discovery hasn't seen it.
     learned: HashMap<Fingerprint, IpAddr>,
+    /// Every address each device was reached at, or said it has, the one
+    /// that worked last first: going back to a network it was on before
+    /// doesn't need discovery to find it again.
+    known: HashMap<Fingerprint, Vec<IpAddr>>,
+    /// What each paired device was last told about this one (`Hello`).
+    introduced: HashMap<Fingerprint, Vec<IpAddr>>,
+    /// When to check on each paired device next (`Shared::check_up`).
+    checks: HashMap<Fingerprint, Check>,
     /// Its addresses on its hotspot, while joined to it.
     extra: HashMap<Fingerprint, Vec<IpAddr>>,
     /// The direct link (hotspot) in use, if any.
@@ -703,7 +716,9 @@ struct State {
     /// only saw its connection drop) hears it was cancelled. Files sent on
     /// their own (batch 0) go by file.
     cancelled_batches: HashMap<BatchKey, (Instant, CancelledBy)>,
-    cancelled_files: HashMap<InKey, (Instant, CancelledBy)>,
+    /// With the send (batch) it was part of: a new send of the same file
+    /// isn't the cancelled one.
+    cancelled_files: HashMap<InKey, (Instant, CancelledBy, u64)>,
     /// Files received lately, and what their sender was told (`Done` or
     /// `Held`): a sender that never heard it (the connection died after
     /// the last byte) offers the file again, and is told again rather
@@ -755,14 +770,91 @@ enum DigitsTry {
 /// discovery seeing it.
 const REACHED_FRESH: Duration = Duration::from_secs(90);
 
+/// A device that answered is checked on again after this long, so it doesn't
+/// lapse while it's still here. A phone leaves it to the computer, which asks
+/// sooner and is heard.
+const CHECK_AFTER: Duration = Duration::from_secs(30);
+const CHECK_AFTER_PHONE: Duration = Duration::from_secs(60);
+
+/// One that doesn't answer: tried again after this long, then twice as long,
+/// up to a limit (longer on a phone, for its battery).
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_MOST: Duration = Duration::from_secs(20);
+const RETRY_MOST_PHONE: Duration = Duration::from_secs(30);
+const RETRY_MOST_ASLEEP: Duration = Duration::from_secs(120);
+
+/// Addresses remembered per device.
+const KNOWN_ADDRS: usize = 8;
+
+/// Checking on a paired device that discovery doesn't see.
+struct Check {
+    busy: bool,
+    fails: u32,
+    next: Instant,
+}
+
 /// How often to look at this device's networks (a cable plugged in or out,
 /// Wi-Fi coming back).
-const NETWORK_CHECK: Duration = Duration::from_secs(1);
+const NETWORK_CHECK: Duration = Duration::from_secs(2);
+const NETWORK_CHECK_ASLEEP: Duration = Duration::from_secs(10);
 
 /// Where paired devices were last seen, kept across restarts.
 const LAST_SEEN_FILE: &str = "last_seen.txt";
 
 impl State {
+    /// Adds an address for `fp`, or moves it to the front (it just worked).
+    fn note_addr(&mut self, fp: Fingerprint, ip: IpAddr) {
+        let known = self.known.entry(fp).or_default();
+        known.retain(|k| *k != ip);
+        known.insert(0, ip);
+        known.truncate(KNOWN_ADDRS);
+    }
+
+    /// Addresses it may have, behind the one that worked last.
+    fn note_addrs(&mut self, fp: Fingerprint, ips: &[IpAddr]) {
+        let known = self.known.entry(fp).or_default();
+        // A disconnected adapter's made-up address (169.254...) reaches nothing
+        // and would push real ones out.
+        let usable =
+            |ip: &&IpAddr| !ip.is_loopback() && !matches!(ip, IpAddr::V4(v4) if v4.is_link_local());
+        for ip in ips.iter().rev().filter(usable) {
+            if known.first() == Some(ip) {
+                continue;
+            }
+            known.retain(|k| k != ip);
+            known.insert(known.len().min(1), *ip);
+        }
+        known.truncate(KNOWN_ADDRS);
+    }
+
+    /// Where it is, for one discovery hasn't seen.
+    fn note_seen(&mut self, fp: Fingerprint, name: &str, port: Option<u16>, platform: &str) {
+        let addrs = self.known.get(&fp).cloned().unwrap_or_default();
+        if addrs.is_empty() {
+            return;
+        }
+        let seen = self.last_seen.entry(fp).or_insert_with(|| DiscoveredPeer {
+            fingerprint: fp,
+            device_name: name.to_owned(),
+            platform: String::new(),
+            addrs,
+            port: DEFAULT_PORT,
+        });
+        if let Some(port) = port {
+            seen.port = port;
+        }
+        if !platform.is_empty() {
+            platform.clone_into(&mut seen.platform);
+        }
+    }
+
+    /// Every address it might be at.
+    fn addrs<'a>(&'a self, fp: &Fingerprint) -> impl Iterator<Item = IpAddr> + use<'a> {
+        let known = self.known.get(fp).into_iter().flatten();
+        let seen = self.last_seen.get(fp).into_iter().flat_map(|p| &p.addrs);
+        known.chain(seen).chain(self.learned.get(fp)).copied()
+    }
+
     /// Nearby right now: seen by discovery, or answered lately.
     fn here(&self, fp: &Fingerprint) -> bool {
         self.nearby.contains_key(fp)
@@ -1045,6 +1137,9 @@ impl Node {
             speeds,
             direct_link: std::sync::atomic::AtomicBool::new(direct_link),
             cable_unused: std::sync::atomic::AtomicBool::new(false),
+            check_soon: std::sync::atomic::AtomicBool::new(false),
+            asleep: std::sync::atomic::AtomicBool::new(false),
+            woken: tokio::sync::Notify::new(),
             refresher: std::sync::OnceLock::new(),
             mirrors: Mutex::default(),
             screen_locked: std::sync::atomic::AtomicBool::new(false),
@@ -1222,11 +1317,27 @@ impl Node {
         peers
     }
 
+    /// This device sleeps (a phone with its screen off): look for others
+    /// less often, so it can. Woken: look at once.
+    pub fn set_asleep(&self, asleep: bool) {
+        if self.shared.asleep.swap(asleep, Ordering::Relaxed) == asleep {
+            return;
+        }
+        if let Some(d) = &self.discovery {
+            d.refresher().set_asleep(asleep);
+        }
+        if !asleep {
+            self.refresh();
+            self.shared.woken.notify_one();
+        }
+    }
+
     /// Ask nearby devices to announce themselves now.
     pub fn refresh(&self) {
         if let Some(d) = &self.discovery {
             d.refresh();
         }
+        self.shared.check_soon.store(true, Ordering::Relaxed);
     }
 
     /// Start showing a pairing code: a QR code, and six digits to type in
@@ -1301,6 +1412,7 @@ impl Node {
             .collect();
         addrs.extend(self.shared.addrs_of(&code.fingerprint));
         let mut stream = connect_any(&tls, &addrs, code.fingerprint).await?;
+        let at = stream.get_ref().0.peer_addr();
 
         PairRequest {
             proof: pairing::proof(&code.secret, &self.shared.fingerprint, &code.fingerprint),
@@ -1319,8 +1431,17 @@ impl Node {
         } else {
             name
         };
+        {
+            let mut state = self.shared.state();
+            if let Ok(at) = at {
+                state.note_addr(code.fingerprint, at.ip());
+            }
+            state.note_addrs(code.fingerprint, &code.addrs);
+            state.note_seen(code.fingerprint, &name, Some(code.port), "");
+        }
         self.shared.trust(code.fingerprint, &name)?;
         let peer = self.shared.peer(code.fingerprint);
+        self.shared.exchange_status(code.fingerprint);
         Ok(peer)
     }
 
@@ -2181,10 +2302,12 @@ impl Shared {
     fn trust(&self, fp: Fingerprint, name: &str) -> Result<()> {
         // The same device paired again after a reinstall has a new identity
         // but the same name: drop the old entry rather than keep a stale twin.
-        // Only ones not seen right now, so two live devices that share a
-        // name both stay.
         let stale: Vec<Fingerprint> = {
             let state = self.state();
+            let new_at: HashSet<IpAddr> = match state.known.get(&fp).and_then(|k| k.first()) {
+                Some(ip) => HashSet::from([*ip]),
+                None => state.addrs(&fp).collect(),
+            };
             self.trusted
                 .list()
                 .into_iter()
@@ -2193,6 +2316,9 @@ impl Shared {
                         && !name.is_empty()
                         && old_name.eq_ignore_ascii_case(name)
                         && !state.nearby.contains_key(old)
+                        // Another phone of the same model has the same name:
+                        // only one that was at this very address is this one.
+                        && state.addrs(old).any(|ip| new_at.contains(&ip))
                 })
                 .map(|(old, _)| old)
                 .collect()
@@ -2205,8 +2331,14 @@ impl Shared {
         self.trusted.save(&self.data_dir)?;
         // Paired again: connected again.
         self.set_disconnected(&fp, false)?;
+        {
+            let mut state = self.state();
+            state.note_seen(fp, name, None, "");
+            state.introduced.remove(&fp);
+            state.checks.remove(&fp);
+            state.remote_auto.remove(&fp);
+        }
         self.save_last_seen();
-        self.state().remote_auto.remove(&fp);
         self.emit(NodeEvent::Paired {
             peer: self.peer(fp),
         });
@@ -2271,10 +2403,13 @@ impl Shared {
         }
         self.emit(match result {
             Ok((path, stats)) => NodeEvent::TransferDone { id, path, stats },
-            Err(e) => NodeEvent::TransferFailed {
-                id,
-                error: e.to_string(),
-            },
+            Err(e) => {
+                let error = e.for_people();
+                if error != e.to_string() {
+                    info!("transfer {id} failed: {e}");
+                }
+                NodeEvent::TransferFailed { id, error }
+            }
         });
     }
 
@@ -2347,7 +2482,12 @@ impl Shared {
         if trusted {
             // An address that just worked: good for sending back, even on a
             // network discovery hasn't seen (a hotspot just joined).
-            self.state().learned.insert(peer, from);
+            {
+                let mut state = self.state();
+                state.learned.insert(peer, from);
+                state.note_addr(peer, from);
+                state.note_seen(peer, "", None, "");
+            }
             self.mark_reached(peer);
         }
         // A paired device may connect before it knows what to send (see
@@ -2388,6 +2528,12 @@ impl Shared {
                     None => Verdict::Lapsed,
                 };
                 v.reply().write_to(&mut stream).await?;
+                let _ = stream.shutdown().await;
+                Ok(())
+            }
+            Request::Hello(theirs) if trusted => {
+                self.take_hello(peer, theirs);
+                self.hello().write_reply(&mut stream).await?;
                 let _ = stream.shutdown().await;
                 Ok(())
             }
@@ -2460,7 +2606,7 @@ impl Shared {
                 let _ = stream.shutdown().await;
                 Ok(())
             }
-            Request::Status(_) => Err(Error::UntrustedPeer(peer)),
+            Request::Status(_) | Request::Hello(_) => Err(Error::UntrustedPeer(peer)),
         }
     }
 
@@ -2480,6 +2626,7 @@ impl Shared {
             let _ = Response::Cancelled.write_to(&mut stream).await;
             return Ok(());
         }
+        let batch_id = offer.batch.id;
         let asked = match self.start_asking(
             peer,
             offer.batch.id,
@@ -2579,7 +2726,7 @@ impl Shared {
                     progress.position()
                 );
             }
-            self.end_incoming(id, resumed_key, result);
+            self.end_incoming(id, resumed_key, batch_id, result);
             if ok {
                 let _ = stream.shutdown().await;
             }
@@ -2611,7 +2758,7 @@ impl Shared {
                 return Ok(());
             }
             Err(e) => {
-                self.end_incoming(id, resumed_key, Err(e));
+                self.end_incoming(id, resumed_key, batch_id, Err(e));
                 return Ok(());
             }
         };
@@ -2757,8 +2904,8 @@ impl Shared {
                 .retain(|_, (t, _)| t.elapsed() < CANCELLED_MEMORY);
             state
                 .cancelled_files
-                .retain(|_, (t, _)| t.elapsed() < CANCELLED_MEMORY);
-            state.cancelled_files.insert(key.clone(), (now, by));
+                .retain(|_, (t, _, _)| t.elapsed() < CANCELLED_MEMORY);
+            state.cancelled_files.insert(key.clone(), (now, by, batch));
             if batch != 0 {
                 state.cancelled_batches.insert((peer, batch), (now, by));
             }
@@ -2827,19 +2974,22 @@ impl Shared {
             .map(|(_, reply)| *reply)
     }
 
-    /// A send we cancelled, coming back (see [`Shared::stop_incoming`]).
+    /// A cancelled send coming back (a retry after its connection broke;
+    /// see [`Shared::stop_incoming`]). Only that send: the same file sent
+    /// again later is a new send (a new batch) and goes through.
     fn was_cancelled(&self, peer: Fingerprint, offer: &Offer) -> bool {
         let state = self.state();
-        let fresh = |(t, _): &(Instant, CancelledBy)| t.elapsed() < CANCELLED_MEMORY;
-        (offer.batch.id != 0
-            && state
+        if offer.batch.id != 0 {
+            return state
                 .cancelled_batches
                 .get(&(peer, offer.batch.id))
-                .is_some_and(fresh))
-            || state
-                .cancelled_files
-                .get(&(peer, offer.name.clone(), offer.size))
-                .is_some_and(fresh)
+                .is_some_and(|(t, _)| t.elapsed() < CANCELLED_MEMORY);
+        }
+        // A file sent on its own has no batch to tell sends apart.
+        state
+            .cancelled_files
+            .get(&(peer, offer.name.clone(), offer.size))
+            .is_some_and(|(t, _, batch)| *batch == 0 && t.elapsed() < CANCELLED_MEMORY)
     }
 
     /// Tell `peer` we stopped sending (best effort, in the background).
@@ -2870,6 +3020,7 @@ impl Shared {
         self: &Arc<Self>,
         id: u64,
         key: InKey,
+        batch: u64,
         result: Result<(PathBuf, TransferStats)>,
     ) {
         let dropped = matches!(result, Err(Error::Io(_) | Error::Truncated { .. }));
@@ -2881,13 +3032,13 @@ impl Shared {
             .state()
             .cancelled_files
             .get(&key)
-            .filter(|(t, _)| t.elapsed() < CANCELLED_MEMORY)
-            .map(|(_, by)| *by);
+            .filter(|(t, _, b)| *b == batch && t.elapsed() < CANCELLED_MEMORY)
+            .map(|(_, by, _)| *by);
         if let Some(by) = cancelled {
             crate::resume::discard(&self.download_dir(), key.0.as_bytes(), &key.1, key.2);
             return self.finish(id, Err(by.error()));
         }
-        let message = result.err().map(|e| e.to_string()).unwrap_or_default();
+        let message = result.err().map(|e| e.for_people()).unwrap_or_default();
         self.state().interrupted.insert(key.clone(), id);
         let shared = self.clone();
         tokio::spawn(async move {
@@ -3146,23 +3297,133 @@ impl Shared {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        let quiet: Vec<Fingerprint> = {
-            let state = self.state();
-            self.trusted
-                .list()
-                .into_iter()
-                .map(|(fp, _)| fp)
-                .filter(|fp| !state.nearby.contains_key(fp))
-                .collect()
-        };
-        for peer in quiet {
-            if self.addrs_of(&peer).is_empty() {
-                continue;
+        for c in self.state().checks.values_mut() {
+            c.fails = 0;
+            c.next = Instant::now();
+        }
+        self.check_up(Duration::ZERO);
+    }
+
+    /// Check on paired devices discovery doesn't see, each when it's due:
+    /// networks that block discovery (schools, offices) otherwise lose a
+    /// device that's right there. `fresh`: one that answered within this
+    /// long needn't be asked.
+    fn check_up(self: &Arc<Self>, fresh: Duration) {
+        let phone = matches!(self.platform.as_str(), "android" | "ios");
+        let now = Instant::now();
+        let due: Vec<(Fingerprint, String, Vec<String>)> = {
+            let mut guard = self.state();
+            let state = &mut *guard;
+            let mut due = Vec::new();
+            for (fp, name) in self.trusted.list() {
+                if state.nearby.contains_key(&fp)
+                    || !self.is_connected(&fp)
+                    || state.reached.get(&fp).is_some_and(|t| t.elapsed() < fresh)
+                    || state.addrs(&fp).next().is_none()
+                {
+                    continue;
+                }
+                let check = state.checks.entry(fp).or_insert(Check {
+                    busy: false,
+                    fails: 0,
+                    next: now,
+                });
+                if !check.busy && check.next <= now {
+                    check.busy = true;
+                    let mut addrs: Vec<String> = Vec::new();
+                    for a in state.addrs(&fp).map(|a| a.to_string()) {
+                        if !addrs.contains(&a) {
+                            addrs.push(a);
+                        }
+                    }
+                    due.push((fp, name, addrs));
+                }
             }
+            due
+        };
+        for (peer, name, addrs) in due {
             let shared = self.clone();
             tokio::spawn(async move {
-                let _ = shared.swap_status(peer).await;
+                let answered =
+                    tokio::time::timeout(Duration::from_secs(20), shared.swap_status(peer)).await;
+                let mut state = shared.state();
+                if let Some(c) = state.checks.get_mut(&peer) {
+                    c.busy = false;
+                    // Logged on changes only (and every 30th failure), so a
+                    // network that blocks discovery can be diagnosed later.
+                    if matches!(answered, Ok(Ok(()))) {
+                        if c.fails > 0 {
+                            info!(
+                                "reach: {name} answered at last (after {} failed checks)",
+                                c.fails
+                            );
+                        }
+                        c.fails = 0;
+                        c.next = Instant::now();
+                    } else {
+                        if c.fails == 0 || c.fails % 30 == 0 {
+                            let why = match &answered {
+                                Err(_) => "no answer in 20 s".to_owned(),
+                                Ok(Err(e)) => e.to_string(),
+                                Ok(Ok(())) => String::new(),
+                            };
+                            info!(
+                                "reach: can't reach {name} at {} ({why}; failed {} times)",
+                                addrs.join(", "),
+                                c.fails + 1
+                            );
+                        }
+                        let most = match (phone, shared.asleep.load(Ordering::Relaxed)) {
+                            (_, true) => RETRY_MOST_ASLEEP,
+                            (true, false) => RETRY_MOST_PHONE,
+                            (false, false) => RETRY_MOST,
+                        };
+                        c.next = Instant::now() + (RETRY_FIRST * (1 << c.fails.min(5))).min(most);
+                        c.fails += 1;
+                    }
+                }
             });
+        }
+    }
+
+    /// What this device tells paired ones about itself.
+    fn hello(&self) -> Hello {
+        Hello {
+            platform: self.platform.clone(),
+            port: self.port,
+            addrs: local_addrs(),
+        }
+    }
+
+    /// What a paired device says about itself.
+    fn take_hello(&self, peer: Fingerprint, theirs: Hello) {
+        {
+            let mut state = self.state();
+            state.note_addrs(peer, &theirs.addrs);
+            state.note_seen(peer, "", Some(theirs.port), &theirs.platform);
+        }
+        self.save_last_seen();
+        self.emit(NodeEvent::PeersChanged);
+    }
+
+    /// Swaps that with a device that hasn't heard it since this one's
+    /// addresses changed. Best effort: older builds refuse.
+    async fn introduce(&self, peer: Fingerprint) {
+        let mine = self.hello();
+        if self.state().introduced.get(&peer) == Some(&mine.addrs) {
+            return;
+        }
+        let swap = async {
+            let mut stream = connect_any(&self.tls, &self.addrs_of(&peer), peer).await?;
+            mine.write_to(&mut stream).await?;
+            // It heard, or it's an older build: not asked again for these.
+            self.state().introduced.insert(peer, mine.addrs.clone());
+            let theirs = Hello::read_body(&mut stream).await?;
+            let _ = stream.shutdown().await;
+            Ok::<_, Error>(theirs)
+        };
+        if let Ok(Ok(theirs)) = tokio::time::timeout(REQUEST_TIMEOUT, swap).await {
+            self.take_hello(peer, theirs);
         }
     }
 
@@ -3182,11 +3443,24 @@ impl Shared {
             let (Ok(fp), Ok(port)) = (fp.parse::<Fingerprint>(), port.parse::<u16>()) else {
                 continue;
             };
-            if !self.trusted.contains(&fp) || state.last_seen.contains_key(&fp) {
+            if !self.trusted.contains(&fp) {
                 continue;
             }
             let addrs: Vec<IpAddr> = addrs.split(',').filter_map(|a| a.parse().ok()).collect();
             if addrs.is_empty() {
+                continue;
+            }
+            // Discovery may already have seen it: that's newer.
+            for ip in addrs
+                .iter()
+                .rev()
+                .filter(|_| !state.known.contains_key(&fp))
+                .copied()
+                .collect::<Vec<_>>()
+            {
+                state.note_addr(fp, ip);
+            }
+            if state.last_seen.contains_key(&fp) {
                 continue;
             }
             state.last_seen.insert(
@@ -3218,11 +3492,18 @@ impl Shared {
                 if !self.trusted.contains(fp) {
                     continue;
                 }
-                let mut addrs: Vec<String> = seen.addrs.iter().map(IpAddr::to_string).collect();
-                if let Some(learned) = state.learned.get(fp) {
-                    let learned = learned.to_string();
-                    if !addrs.contains(&learned) {
-                        addrs.insert(0, learned);
+                let mut addrs: Vec<String> = Vec::new();
+                let known = state.known.get(fp).into_iter().flatten();
+                for ip in state
+                    .learned
+                    .get(fp)
+                    .into_iter()
+                    .chain(known)
+                    .chain(&seen.addrs)
+                {
+                    let ip = ip.to_string();
+                    if !addrs.contains(&ip) && addrs.len() < KNOWN_ADDRS {
+                        addrs.push(ip);
                     }
                 }
                 let platform = if seen.platform.is_empty() {
@@ -3292,8 +3573,14 @@ impl Shared {
             .await
             .map_err(|_| Error::Unreachable)??;
         self.record_remote_status(peer, theirs);
+        if let Ok(at) = stream.get_ref().0.peer_addr() {
+            let mut state = self.state();
+            state.note_addr(peer, at.ip());
+            state.note_seen(peer, "", None, "");
+        }
         self.mark_reached(peer);
         let _ = stream.shutdown().await;
+        self.introduce(peer).await;
         Ok(())
     }
 
@@ -3349,7 +3636,15 @@ async fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
             else {
                 return; // untrusted device outside a pairing window, or junk
             };
+            // Where a device that pairs is, should discovery not see it;
+            // forgotten again if it didn't pair.
+            if !shared.trusted.contains(&peer) {
+                shared.state().note_addr(peer, addr.ip());
+            }
             let _ = shared.serve(stream, peer, addr.ip()).await;
+            if !shared.trusted.contains(&peer) {
+                shared.state().known.remove(&peer);
+            }
         });
     }
 }
@@ -3378,7 +3673,18 @@ async fn discovery_loop(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Dis
                     {
                         shared.exchange_status(peer.fingerprint);
                     }
+                    if shared.trusted.contains(&peer.fingerprint) {
+                        state.note_addrs(peer.fingerprint, &peer.addrs);
+                    }
                     state.last_seen.insert(peer.fingerprint, peer.clone());
+                    if shared.trusted.contains(&peer.fingerprint)
+                        && !state.nearby.contains_key(&peer.fingerprint)
+                    {
+                        info!(
+                            "reach: discovery found {} at {:?}",
+                            peer.device_name, peer.addrs
+                        );
+                    }
                     state.nearby.insert(peer.fingerprint, peer);
                 }
                 DiscoveryEvent::Lost(fp) => {
@@ -3397,6 +3703,23 @@ async fn discovery_loop(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Dis
 /// networks there are now are asked to say they're here, and paired
 /// devices are checked at their last addresses. Also notices a device that
 /// answered a while ago going quiet.
+/// This device's networks, for the log (diagnosing networks that block
+/// discovery needs to know which one it was on).
+fn log_nets(nets: &[(Ipv4Addr, Ipv4Addr, LinkKind)]) {
+    let list: Vec<String> = nets
+        .iter()
+        .map(|(ip, mask, kind)| format!("{ip}/{} {kind:?}", u32::from(*mask).count_ones()))
+        .collect();
+    info!(
+        "networks now: {}",
+        if list.is_empty() {
+            "none".to_owned()
+        } else {
+            list.join(", ")
+        }
+    );
+}
+
 async fn network_loop(shared: Arc<Shared>) {
     let signature = || {
         let mut nets: Vec<(Ipv4Addr, Ipv4Addr, LinkKind)> = link::local_nets()
@@ -3407,15 +3730,28 @@ async fn network_loop(shared: Arc<Shared>) {
         nets
     };
     let mut last = signature();
+    log_nets(&last);
     let mut here: HashSet<Fingerprint> = HashSet::new();
+    let check_after = match shared.platform.as_str() {
+        "android" | "ios" => CHECK_AFTER_PHONE,
+        _ => CHECK_AFTER,
+    };
     let mut tick = tokio::time::interval(NETWORK_CHECK);
     loop {
         tick.tick().await;
+        if shared.asleep.load(Ordering::Relaxed) {
+            // Nothing to look at often; a transfer or a question wakes the
+            // rest of the core by itself.
+            let _ = tokio::time::timeout(NETWORK_CHECK_ASLEEP, shared.woken.notified()).await;
+            tick.reset_immediately();
+            tick.tick().await;
+        }
         let now = tokio::task::spawn_blocking(signature)
             .await
             .unwrap_or_default();
         let mut changed = false;
         if now != last {
+            log_nets(&now);
             last = now;
             changed = true;
             if let Some(r) = shared.refresher.get() {
@@ -3423,6 +3759,13 @@ async fn network_loop(shared: Arc<Shared>) {
             }
             shared.probe_paired();
         }
+        if shared.check_soon.swap(false, Ordering::Relaxed) {
+            for c in shared.state().checks.values_mut() {
+                c.next = Instant::now();
+            }
+            shared.check_up(Duration::from_secs(5));
+        }
+        shared.check_up(check_after);
         // Answered-lately devices that have gone quiet.
         let now_here: HashSet<Fingerprint> = {
             let state = shared.state();
@@ -4181,6 +4524,141 @@ mod tests {
         assert_eq!(crate::link::kind_toward(&nets, first), Some(fast));
     }
 
+    /// Nodes with no discovery at all, as on networks that block it.
+    async fn start_blind(
+        name: &str,
+        platform: &str,
+        dir: &tempfile::TempDir,
+    ) -> (Node, mpsc::UnboundedReceiver<NodeEvent>) {
+        let mut config = NodeConfig::new(
+            dir.path().join("id"),
+            dir.path().join("downloads"),
+            name,
+            platform,
+        );
+        config.port = Some(0);
+        config.bind = Ipv4Addr::LOCALHOST.into();
+        config.discovery = DiscoveryConfig {
+            mdns: false,
+            broadcast: false,
+            ..DiscoveryConfig::default()
+        };
+        Node::start(config).await.unwrap()
+    }
+
+    fn pair_at(node: &Node, qr: &str) -> String {
+        let mut code = PairingCode::parse(qr).unwrap();
+        code.addrs = vec![Ipv4Addr::LOCALHOST.into()];
+        code.port = node.port();
+        code.to_uri()
+    }
+
+    fn seen(node: &Node, fp: Fingerprint) -> Peer {
+        node.peers()
+            .into_iter()
+            .find(|p| p.fingerprint == fp)
+            .unwrap()
+    }
+
+    /// Paired without discovery: each knows where the other is and what it
+    /// is, keeps seeing it after it lapses, and finds it after a restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stays_connected_without_discovery() {
+        let (ld, pd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (laptop, _le) = start_blind("Laptop", "windows", &ld).await;
+        let (phone, _pe) = start_blind("Phone", "android", &pd).await;
+        let (lfp, pfp) = (laptop.fingerprint(), phone.fingerprint());
+        let qr = pair_at(&laptop, &laptop.start_pairing().qr);
+        phone.pair(&qr).await.unwrap();
+        until(|| {
+            let (p, l) = (seen(&laptop, pfp), seen(&phone, lfp));
+            p.online && p.platform == "android" && l.online && l.platform == "windows"
+        })
+        .await;
+        // Long quiet: checked on again, on its own.
+        let Some(past) = Instant::now().checked_sub(REACHED_FRESH * 2) else {
+            return;
+        };
+        laptop.shared.state().reached.insert(pfp, past);
+        assert!(!seen(&laptop, pfp).online);
+        until(|| seen(&laptop, pfp).online).await;
+        // A restart, with only the file to go by (the port it had is in it).
+        drop(laptop);
+        let (laptop, _le) = start_blind("Laptop", "windows", &ld).await;
+        until(|| seen(&laptop, pfp).online && seen(&laptop, pfp).platform == "android").await;
+        // The laptop's port changed with the restart: the phone heard.
+        until(|| phone.shared.state().last_seen[&lfp].port == laptop.port()).await;
+        laptop.shared.state().reached.clear();
+        until(|| seen(&laptop, pfp).online).await;
+    }
+
+    /// A device that's away is tried again, less and less often.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_device_that_is_away_is_tried_again() {
+        let ((laptop, _le, _ld), (phone, _pe, _pd)) = paired_pair().await;
+        let fp = phone.fingerprint();
+        // Until what pairing started is done.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(phone);
+        {
+            let mut state = laptop.shared.state();
+            state.nearby.remove(&fp);
+            state.reached.remove(&fp);
+        }
+        until(|| {
+            laptop
+                .shared
+                .state()
+                .checks
+                .get(&fp)
+                .is_some_and(|c| c.fails == 1 && !c.busy)
+        })
+        .await;
+        let next = laptop.shared.state().checks[&fp].next;
+        assert!(next > Instant::now() + Duration::from_secs(2));
+        // The app was opened: at once.
+        laptop.refresh();
+        until(|| laptop.shared.state().checks[&fp].fails == 2).await;
+    }
+
+    /// Addresses from one network survive being seen on another.
+    #[tokio::test]
+    async fn addresses_are_kept_across_networks() {
+        let fp = Fingerprint::from_bytes([7; 32]);
+        let ip = |n: u8| IpAddr::V4(Ipv4Addr::new(10, 0, n, 1));
+        let mut state = State::default();
+        state.note_addr(fp, ip(1));
+        state.note_addrs(fp, &[ip(2), ip(3)]);
+        assert_eq!(state.known[&fp], [ip(1), ip(2), ip(3)]);
+        state.note_addr(fp, ip(3));
+        assert_eq!(state.known[&fp], [ip(3), ip(1), ip(2)]);
+        for n in 4..30 {
+            state.note_addr(fp, ip(n));
+        }
+        assert_eq!(state.known[&fp].len(), KNOWN_ADDRS);
+        assert_eq!(state.known[&fp][0], ip(29));
+    }
+
+    /// Two phones of a model share a name: pairing the second doesn't
+    /// unpair the first, seen lately or not. The same phone reinstalled
+    /// (same address) does replace its old self.
+    #[tokio::test]
+    async fn same_named_phones_both_stay_paired() {
+        let dir = tempfile::tempdir().unwrap();
+        let (laptop, _e) = start_blind("Laptop", "windows", &dir).await;
+        let shared = &laptop.shared;
+        let fp = |n| Fingerprint::from_bytes([n; 32]);
+        let ip = |n: u8| IpAddr::V4(Ipv4Addr::new(192, 0, 2, n));
+        for n in [1, 2] {
+            shared.state().note_addr(fp(n), ip(n));
+            shared.trust(fp(n), "Galaxy A54 5G").unwrap();
+        }
+        assert!(shared.trusted.contains(&fp(1)) && shared.trusted.contains(&fp(2)));
+        shared.state().note_addr(fp(3), ip(2));
+        shared.trust(fp(3), "Galaxy A54 5G").unwrap();
+        assert!(shared.trusted.contains(&fp(1)) && !shared.trusted.contains(&fp(2)));
+    }
+
     /// An address that never answers, listed first, doesn't hold up the
     /// one that does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4622,6 +5100,45 @@ mod tests {
             assert!(!matches!(e, NodeEvent::TransferStarted { .. }), "{e:?}");
         }
         no_partials(&phone_dir.path().join("downloads"));
+    }
+
+    /// A cancel only stops that send: the same file sent again later
+    /// arrives, whichever side cancelled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_same_file_can_be_sent_again_after_a_cancel() {
+        let ((laptop, mut laptop_events, laptop_dir), (phone, mut phone_events, phone_dir)) =
+            paired_quiet().await;
+        let file = big_files(laptop_dir.path(), 1).remove(0);
+        for receiver_cancels in [false, true] {
+            let ids = laptop.send_files(phone.fingerprint(), vec![file.clone()]);
+            let NodeEvent::TransferStarted { id, .. } = next(&mut phone_events, |e| {
+                matches!(e, NodeEvent::TransferStarted { .. })
+            })
+            .await
+            else {
+                unreachable!()
+            };
+            if receiver_cancels {
+                assert!(phone.cancel(id));
+            } else {
+                assert!(laptop.cancel(ids[0]));
+            }
+            let (mine, theirs) = if receiver_cancels {
+                ("they cancelled", "cancelled")
+            } else {
+                ("cancelled", "they cancelled")
+            };
+            assert_eq!(outcomes(&mut laptop_events, 1).await[0].1, mine);
+            assert_eq!(outcomes(&mut phone_events, 1).await[0].1, theirs);
+
+            // Again: it goes through.
+            laptop.send_files(phone.fingerprint(), vec![file.clone()]);
+            let sent = outcomes(&mut laptop_events, 1).await;
+            assert_eq!(sent[0].1, "", "sending again after a cancel: {sent:?}");
+            let got = outcomes(&mut phone_events, 1).await;
+            assert_eq!(got[0].1, "", "receiving again after a cancel: {got:?}");
+        }
+        let _ = phone_dir;
     }
 
     /// Cancelling while the receiver's user is being asked closes the

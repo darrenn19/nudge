@@ -139,6 +139,33 @@ pub struct PathSpeed {
     pub speed: f64,
 }
 
+/// A file sent or received, for the Activity screen (kept across
+/// restarts; see `crate::history`). Times are milliseconds since 1970.
+#[derive(Debug, Clone)]
+pub struct HistoryEntry {
+    /// Unique, for `forget_history`.
+    pub key: String,
+    /// Files of one send share it (with the same device and direction).
+    pub group: i64,
+    pub device_id: String,
+    /// The device's name when it started.
+    pub device_name: String,
+    pub incoming: bool,
+    pub file_name: String,
+    pub size: i64,
+    pub started_ms: i64,
+    pub ended_ms: i64,
+    /// "done", or why not (the core's words: "they declined", "cancelled"...).
+    pub outcome: String,
+    /// The receiver's user was asked (rather than it being accepted
+    /// automatically).
+    pub asked: bool,
+    /// Outgoing: they said yes.
+    pub accepted: bool,
+    /// The saved file (incoming) or the source (outgoing), if done.
+    pub path: String,
+}
+
 /// Something the app should react to. See `nudge_core::NodeEvent`.
 /// Sizes and IDs are i64 so they arrive in Dart as plain `int`s.
 #[derive(Debug, Clone)]
@@ -409,6 +436,8 @@ pub(crate) struct Core {
     native: Mutex<Option<NativeListener>>,
     /// Events from before anyone listened, handed to the first listener.
     early: Mutex<Vec<AppEvent>>,
+    /// What was sent and received.
+    history: crate::history::History,
 }
 
 pub(crate) type NativeListener = Box<dyn Fn(&AppEvent) + Send + Sync>;
@@ -427,6 +456,7 @@ pub(crate) async fn start_core(config: NodeConfig) -> Result<Arc<Core>> {
     let core = CORE
         .get_or_try_init(|| async move {
             nudge_core::logging::to_file(&config.data_dir);
+            let history = crate::history::History::load(config.data_dir.clone());
             log::info!("nudge {} starting on {}", nudge_core::VERSION, config.platform);
             let (node, mut rx) = runtime()
                 .spawn(Node::start(config))
@@ -437,6 +467,7 @@ pub(crate) async fn start_core(config: NodeConfig) -> Result<Arc<Core>> {
                 dart: Mutex::new(None),
                 native: Mutex::new(None),
                 early: Mutex::new(Vec::new()),
+                history,
             });
             let delivering = core.clone();
             runtime().spawn(async move {
@@ -467,7 +498,16 @@ pub(crate) async fn start_core(config: NodeConfig) -> Result<Arc<Core>> {
                         }
                         _ => {}
                     }
-                    delivering.deliver(event.into());
+                    let event: AppEvent = event.into();
+                    delivering.history.observe(&event, |id| {
+                        delivering
+                            .node
+                            .peers()
+                            .into_iter()
+                            .find(|p| p.fingerprint.to_string() == id)
+                            .map(|p| p.device_name)
+                    });
+                    delivering.deliver(event);
                 }
             });
             anyhow::Ok(core)
@@ -541,6 +581,28 @@ impl NudgeApp {
             let _ = sink.add(event);
         }
         *core.dart.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    }
+
+    /// Files sent and received, finished, newest first (kept across
+    /// restarts).
+    #[frb(sync)]
+    pub fn history(&self) -> Vec<HistoryEntry> {
+        CORE.get().map(|c| c.history.list()).unwrap_or_default()
+    }
+
+    /// Remove these entries (by `HistoryEntry::key`).
+    #[frb(sync)]
+    pub fn forget_history(&self, keys: Vec<String>) {
+        if let Some(c) = CORE.get() {
+            c.history.forget(&keys);
+        }
+    }
+
+    #[frb(sync)]
+    pub fn clear_history(&self) {
+        if let Some(c) = CORE.get() {
+            c.history.clear();
+        }
     }
 
     #[frb(sync)]

@@ -109,4 +109,10 @@ object Device {
             acquire()
         }
     }
+
+    @Synchronized
+    fun releaseMulticast() {
+        multicastLock?.takeIf { it.isHeld }?.release()
+        multicastLock = null
+    }
 }

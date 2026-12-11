@@ -86,6 +86,12 @@ object LockState {
         told = locked
         // Whatever the files setting: a locked phone never shares its screen.
         Core.setScreenLocked(locked)
+        // Screen off: look for devices less, and stop every multicast packet
+        // on the Wi-Fi from waking the phone (paired computers still reach it
+        // at its address). Screen on: look around at once.
+        val asleep = context.getSystemService(PowerManager::class.java)?.isInteractive == false
+        if (asleep) Device.releaseMulticast() else Device.holdMulticast(context)
+        Core.setAsleep(asleep)
         val mode = if (!locked) {
             "usual"
         } else {

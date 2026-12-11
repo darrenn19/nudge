@@ -38,6 +38,7 @@ class Bump:
     depth: float  # px past the straight edge
     start: float  # shares of the body's height from its top
     end: float
+    flush: bool = False  # a key level with the frame, found by the gaps at its ends
 
 
 def body_mask(img: Image.Image, tolerance: int) -> np.ndarray:
@@ -92,6 +93,39 @@ def bumps_on(out: np.ndarray, top: int, height: int, edge: str, min_depth: float
     return found
 
 
+def flush_keys(out: np.ndarray, top: int, height: int, edge: str, bumps: list[Bump]) -> list[Bump]:
+    """Keys level with the frame (a fingerprint power key): no bump, but the
+    outline dips into the small gap at each end of the key. Two such notches
+    a key's length apart, away from the corners and from any bump, are one."""
+    dip = out <= -1
+    notches = []  # (first row, last row), as indexes into out
+    i, n = 0, len(out)
+    longest = max(3, int(0.015 * height))
+    while i < n:
+        if not dip[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and dip[j]:
+            j += 1
+        if 2 <= j - i <= longest and 0.08 * height < i < 0.92 * height:
+            notches.append((i, j - 1))
+        i = j
+    taken = [(b.top - top, b.bottom - top) for b in bumps if b.edge == edge]
+    found = []
+    k = 0
+    while k + 1 < len(notches):
+        (a0, _), (_, b1) = notches[k], notches[k + 1]
+        long_enough = 0.04 * height <= b1 - a0 <= 0.16 * height
+        clear = all(b1 < t0 or a0 > t1 for t0, t1 in taken)
+        if long_enough and clear:
+            found.append(Bump(edge, top + a0, top + b1, 0.0, a0 / (height - 1), b1 / (height - 1), flush=True))
+            k += 2
+        else:
+            k += 1
+    return found
+
+
 def measure(img: Image.Image, view: str = "front", tolerance: int = 24) -> tuple[list[Bump], tuple[int, int]]:
     mask = body_mask(img, tolerance)
     top, bottom, left, right = edges(mask)
@@ -103,6 +137,7 @@ def measure(img: Image.Image, view: str = "front", tolerance: int = 24) -> tuple
     base_l = np.nanmedian(left[mid])
     min_depth = max(1.5, 0.004 * width)
     found = bumps_on(right - base_r, top, height, "right", min_depth) + bumps_on(base_l - left, top, height, "left", min_depth)
+    found += flush_keys(right - base_r, top, height, "right", found) + flush_keys(base_l - left, top, height, "left", found)
     if view == "back":  # seen from behind, left and right swap
         for b in found:
             b.edge = "left" if b.edge == "right" else "right"
@@ -120,7 +155,7 @@ def mark(img: Image.Image, found: list[Bump], span: tuple[int, int], view: str, 
     for b in found:
         image_side = b.edge if view == "front" else ("left" if b.edge == "right" else "right")
         x0, x1 = (w - 40, w - 4) if image_side == "right" else (4, 40)
-        d.rectangle([x0, b.top, x1, b.bottom], outline=(255, 40, 40), width=3)
+        d.rectangle([x0, b.top, x1, b.bottom], outline=(255, 150, 0) if b.flush else (255, 40, 40), width=3)
     out.save(path)
 
 
@@ -152,7 +187,8 @@ def main(argv: list[str] | None = None) -> None:
     found, span = measure(img, a.view, a.tolerance)
     mark(img, found, span, a.view, a.image.rsplit(".", 1)[0] + ".marked.png")
     for b in found:
-        print(f"{b.edge:5}  {b.start:.3f} - {b.end:.3f}  ({b.depth:.1f} px proud)", file=sys.stderr)
+        how = "flush (between the gaps at its ends)" if b.flush else f"{b.depth:.1f} px proud"
+        print(f"{b.edge:5}  {b.start:.3f} - {b.end:.3f}  ({how})", file=sys.stderr)
     labels = {e: [x for x in v.split(",") if x] for e, v in (("left", a.left), ("right", a.right)) if v}
     if labels:
         split = lambda s: [x for x in s.split(",") if x]  # noqa: E731

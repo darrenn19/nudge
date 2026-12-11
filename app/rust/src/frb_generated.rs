@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1614672979;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 2111307856;
 
 // Section: executor
 
@@ -363,6 +363,54 @@ fn wire__crate__api__nudge__NudgeApp_check_link_impl(
                     .await,
                 )
             }
+        },
+    )
+}
+fn wire__crate__api__nudge__NudgeApp_clear_history_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "NudgeApp_clear_history",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<NudgeApp>,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::nudge::NudgeApp::clear_history(&*api_that_guard);
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
         },
     )
 }
@@ -701,6 +749,102 @@ fn wire__crate__api__nudge__NudgeApp_events_impl(
                     std::result::Result::Ok(output_ok)
                 })())
             }
+        },
+    )
+}
+fn wire__crate__api__nudge__NudgeApp_forget_history_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "NudgeApp_forget_history",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<NudgeApp>,
+            >>::sse_decode(&mut deserializer);
+            let api_keys = <Vec<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::nudge::NudgeApp::forget_history(&*api_that_guard, api_keys);
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__nudge__NudgeApp_history_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "NudgeApp_history",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<NudgeApp>,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ =
+                    flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                        flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                            &api_that, 0, false,
+                        ),
+                    ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok =
+                    Ok::<_, ()>(crate::api::nudge::NudgeApp::history(&*api_that_guard))?;
+                std::result::Result::Ok(output_ok)
+            })())
         },
     )
 }
@@ -2499,6 +2643,40 @@ impl SseDecode for f64 {
     }
 }
 
+impl SseDecode for crate::api::nudge::HistoryEntry {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_key = <String>::sse_decode(deserializer);
+        let mut var_group = <i64>::sse_decode(deserializer);
+        let mut var_deviceId = <String>::sse_decode(deserializer);
+        let mut var_deviceName = <String>::sse_decode(deserializer);
+        let mut var_incoming = <bool>::sse_decode(deserializer);
+        let mut var_fileName = <String>::sse_decode(deserializer);
+        let mut var_size = <i64>::sse_decode(deserializer);
+        let mut var_startedMs = <i64>::sse_decode(deserializer);
+        let mut var_endedMs = <i64>::sse_decode(deserializer);
+        let mut var_outcome = <String>::sse_decode(deserializer);
+        let mut var_asked = <bool>::sse_decode(deserializer);
+        let mut var_accepted = <bool>::sse_decode(deserializer);
+        let mut var_path = <String>::sse_decode(deserializer);
+        return crate::api::nudge::HistoryEntry {
+            key: var_key,
+            group: var_group,
+            device_id: var_deviceId,
+            device_name: var_deviceName,
+            incoming: var_incoming,
+            file_name: var_fileName,
+            size: var_size,
+            started_ms: var_startedMs,
+            ended_ms: var_endedMs,
+            outcome: var_outcome,
+            asked: var_asked,
+            accepted: var_accepted,
+            path: var_path,
+        };
+    }
+}
+
 impl SseDecode for i32 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2552,6 +2730,18 @@ impl SseDecode for Vec<crate::api::nudge::DeviceInfo> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<crate::api::nudge::DeviceInfo>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::nudge::HistoryEntry> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::nudge::HistoryEntry>::sse_decode(deserializer));
         }
         return ans_;
     }
@@ -2730,29 +2920,29 @@ fn pde_ffi_dispatcher_primary_impl(
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
         6 => wire__crate__api__nudge__NudgeApp_check_link_impl(port, ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__nudge__NudgeApp_events_impl(port, ptr, rust_vec_len, data_len),
-        16 => {
+        14 => wire__crate__api__nudge__NudgeApp_events_impl(port, ptr, rust_vec_len, data_len),
+        19 => {
             wire__crate__api__nudge__NudgeApp_mirror_device_impl(port, ptr, rust_vec_len, data_len)
         }
-        18 => wire__crate__api__nudge__NudgeApp_pair_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__nudge__NudgeApp_pair_nearby_impl(port, ptr, rust_vec_len, data_len),
-        22 => {
+        21 => wire__crate__api__nudge__NudgeApp_pair_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__nudge__NudgeApp_pair_nearby_impl(port, ptr, rust_vec_len, data_len),
+        25 => {
             wire__crate__api__nudge__NudgeApp_send_clipboard_impl(port, ptr, rust_vec_len, data_len)
         }
-        23 => wire__crate__api__nudge__NudgeApp_send_clipboard_image_impl(
+        26 => wire__crate__api__nudge__NudgeApp_send_clipboard_image_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        34 => wire__crate__api__nudge__NudgeApp_start_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__nudge__NudgeApp_start_web_share_impl(
+        37 => wire__crate__api__nudge__NudgeApp_start_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__nudge__NudgeApp_start_web_share_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        42 => wire__crate__api__nudge__init_app_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__nudge__init_app_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2770,35 +2960,38 @@ fn pde_ffi_dispatcher_sync_impl(
         3 => wire__crate__api__nudge__NudgeApp_answer_pair_impl(ptr, rust_vec_len, data_len),
         4 => wire__crate__api__nudge__NudgeApp_cancel_pairing_impl(ptr, rust_vec_len, data_len),
         5 => wire__crate__api__nudge__NudgeApp_cancel_transfer_impl(ptr, rust_vec_len, data_len),
-        7 => wire__crate__api__nudge__NudgeApp_device_id_impl(ptr, rust_vec_len, data_len),
-        8 => wire__crate__api__nudge__NudgeApp_device_name_impl(ptr, rust_vec_len, data_len),
-        9 => wire__crate__api__nudge__NudgeApp_devices_impl(ptr, rust_vec_len, data_len),
-        10 => wire__crate__api__nudge__NudgeApp_direct_link_impl(ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__nudge__NudgeApp_discovery_running_impl(ptr, rust_vec_len, data_len),
-        12 => wire__crate__api__nudge__NudgeApp_download_dir_impl(ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__nudge__NudgeApp_hotspot_ready_impl(ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__nudge__NudgeApp_joined_impl(ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__nudge__NudgeApp_mirror_sessions_impl(ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__nudge__NudgeApp_pair_code_impl(ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__nudge__NudgeApp_refresh_impl(ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__nudge__NudgeApp_send_files_impl(ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__nudge__NudgeApp_send_open_files_impl(ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__nudge__NudgeApp_set_auto_accept_impl(ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__nudge__NudgeApp_set_cable_unused_impl(ptr, rust_vec_len, data_len),
-        28 => {
+        7 => wire__crate__api__nudge__NudgeApp_clear_history_impl(ptr, rust_vec_len, data_len),
+        8 => wire__crate__api__nudge__NudgeApp_device_id_impl(ptr, rust_vec_len, data_len),
+        9 => wire__crate__api__nudge__NudgeApp_device_name_impl(ptr, rust_vec_len, data_len),
+        10 => wire__crate__api__nudge__NudgeApp_devices_impl(ptr, rust_vec_len, data_len),
+        11 => wire__crate__api__nudge__NudgeApp_direct_link_impl(ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__nudge__NudgeApp_discovery_running_impl(ptr, rust_vec_len, data_len),
+        13 => wire__crate__api__nudge__NudgeApp_download_dir_impl(ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__nudge__NudgeApp_forget_history_impl(ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__nudge__NudgeApp_history_impl(ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__nudge__NudgeApp_hotspot_ready_impl(ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__nudge__NudgeApp_joined_impl(ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__nudge__NudgeApp_mirror_sessions_impl(ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__nudge__NudgeApp_pair_code_impl(ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__nudge__NudgeApp_refresh_impl(ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__nudge__NudgeApp_send_files_impl(ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__nudge__NudgeApp_send_open_files_impl(ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__nudge__NudgeApp_set_auto_accept_impl(ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__nudge__NudgeApp_set_cable_unused_impl(ptr, rust_vec_len, data_len),
+        31 => {
             wire__crate__api__nudge__NudgeApp_set_clipboard_sync_impl(ptr, rust_vec_len, data_len)
         }
-        29 => wire__crate__api__nudge__NudgeApp_set_connected_impl(ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__nudge__NudgeApp_set_direct_link_impl(ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__nudge__NudgeApp_set_download_dir_impl(ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__nudge__NudgeApp_set_receiving_impl(ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__nudge__NudgeApp_set_screen_locked_impl(ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__nudge__NudgeApp_start_pairing_impl(ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__nudge__NudgeApp_stop_mirror_impl(ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__nudge__NudgeApp_stop_web_share_impl(ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__nudge__NudgeApp_unpair_impl(ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__nudge__NudgeApp_warm_impl(ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__nudge__NudgeApp_web_share_url_impl(ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__nudge__NudgeApp_set_connected_impl(ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__nudge__NudgeApp_set_direct_link_impl(ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__nudge__NudgeApp_set_download_dir_impl(ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__nudge__NudgeApp_set_receiving_impl(ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__nudge__NudgeApp_set_screen_locked_impl(ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__nudge__NudgeApp_start_pairing_impl(ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__nudge__NudgeApp_stop_mirror_impl(ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__nudge__NudgeApp_stop_web_share_impl(ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__nudge__NudgeApp_unpair_impl(ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__nudge__NudgeApp_warm_impl(ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__nudge__NudgeApp_web_share_url_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3025,6 +3218,38 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::nudge::DeviceInfo>
     for crate::api::nudge::DeviceInfo
 {
     fn into_into_dart(self) -> crate::api::nudge::DeviceInfo {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::nudge::HistoryEntry {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.key.into_into_dart().into_dart(),
+            self.group.into_into_dart().into_dart(),
+            self.device_id.into_into_dart().into_dart(),
+            self.device_name.into_into_dart().into_dart(),
+            self.incoming.into_into_dart().into_dart(),
+            self.file_name.into_into_dart().into_dart(),
+            self.size.into_into_dart().into_dart(),
+            self.started_ms.into_into_dart().into_dart(),
+            self.ended_ms.into_into_dart().into_dart(),
+            self.outcome.into_into_dart().into_dart(),
+            self.asked.into_into_dart().into_dart(),
+            self.accepted.into_into_dart().into_dart(),
+            self.path.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::nudge::HistoryEntry
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::nudge::HistoryEntry>
+    for crate::api::nudge::HistoryEntry
+{
+    fn into_into_dart(self) -> crate::api::nudge::HistoryEntry {
         self
     }
 }
@@ -3377,6 +3602,25 @@ impl SseEncode for f64 {
     }
 }
 
+impl SseEncode for crate::api::nudge::HistoryEntry {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.key, serializer);
+        <i64>::sse_encode(self.group, serializer);
+        <String>::sse_encode(self.device_id, serializer);
+        <String>::sse_encode(self.device_name, serializer);
+        <bool>::sse_encode(self.incoming, serializer);
+        <String>::sse_encode(self.file_name, serializer);
+        <i64>::sse_encode(self.size, serializer);
+        <i64>::sse_encode(self.started_ms, serializer);
+        <i64>::sse_encode(self.ended_ms, serializer);
+        <String>::sse_encode(self.outcome, serializer);
+        <bool>::sse_encode(self.asked, serializer);
+        <bool>::sse_encode(self.accepted, serializer);
+        <String>::sse_encode(self.path, serializer);
+    }
+}
+
 impl SseEncode for i32 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3419,6 +3663,16 @@ impl SseEncode for Vec<crate::api::nudge::DeviceInfo> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::nudge::DeviceInfo>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::nudge::HistoryEntry> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::nudge::HistoryEntry>::sse_encode(item, serializer);
         }
     }
 }

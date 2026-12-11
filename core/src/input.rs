@@ -326,11 +326,21 @@ pub enum Input {
     Playing(bool),
     /// From the viewer: the long press action of what is at this point (a
     /// right click), without a long press's wait where possible.
-    LongPress { x: u16, y: u16 },
+    LongPress {
+        x: u16,
+        y: u16,
+    },
     /// From the viewer: two fingers around (x, y), compared with how the
     /// pinch started: `scale` in 1/1000, `angle` in 1/1000 rad clockwise,
     /// moved by `dx`, `dy` 1/100 mm. Ends with `PanEnd`.
-    Pinch { x: u16, y: u16, scale: u16, angle: i16, dx: i16, dy: i16 },
+    Pinch {
+        x: u16,
+        y: u16,
+        scale: u16,
+        angle: i16,
+        dx: i16,
+        dy: i16,
+    },
 }
 
 /// A screen's shape (`Input::Screen`).
@@ -424,7 +434,14 @@ impl Input {
                 }
                 m
             }
-            Input::Pinch { x, y, scale, angle, dx, dy } => {
+            Input::Pinch {
+                x,
+                y,
+                scale,
+                angle,
+                dx,
+                dy,
+            } => {
                 let mut m = vec![PINCH];
                 for v in [*x, *y, *scale, *angle as u16, *dx as u16, *dy as u16] {
                     m.extend_from_slice(&v.to_be_bytes());
@@ -538,7 +555,10 @@ impl Input {
                 _ => return None,
             }),
             PLAYING if !b.is_empty() => Input::Playing(b[0] != 0),
-            LONG_PRESS if b.len() >= 4 => Input::LongPress { x: u16_at(0), y: u16_at(2) },
+            LONG_PRESS if b.len() >= 4 => Input::LongPress {
+                x: u16_at(0),
+                y: u16_at(2),
+            },
             PINCH if b.len() >= 12 => Input::Pinch {
                 x: u16_at(0),
                 y: u16_at(2),
@@ -686,7 +706,14 @@ mod tests {
             Input::Media(MediaButton::Previous),
             Input::Playing(true),
             Input::LongPress { x: 1, y: 65535 },
-            Input::Pinch { x: 1, y: 2, scale: 1500, angle: -300, dx: -7, dy: 8 },
+            Input::Pinch {
+                x: 1,
+                y: 2,
+                scale: 1500,
+                angle: -300,
+                dx: -7,
+                dy: 8,
+            },
             Input::Key(Key::VolumeUp, 0),
             Input::Key(Key::PowerMenu, 0),
             Input::Screen(ScreenShape {

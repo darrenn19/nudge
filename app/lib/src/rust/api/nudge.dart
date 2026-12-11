@@ -11,7 +11,7 @@ part 'nudge.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `deliver`, `into_outgoing`, `mirror_title`, `parse_id`, `route_name`, `running_core`, `runtime`, `set_native`, `start_core`, `take_early`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Core`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<NudgeApp>>
 abstract class NudgeApp implements RustOpaqueInterface {
@@ -39,6 +39,8 @@ abstract class NudgeApp implements RustOpaqueInterface {
   /// on, with the speeds measured to it before. Under a second normally.
   Future<LinkReport> checkLink({required String deviceId});
 
+  void clearHistory();
+
   String deviceId();
 
   String deviceName();
@@ -57,6 +59,13 @@ abstract class NudgeApp implements RustOpaqueInterface {
   /// Deliver events to this window. A later call (a new window) takes
   /// over from an earlier one.
   Stream<AppEvent> events();
+
+  /// Remove these entries (by `HistoryEntry::key`).
+  void forgetHistory({required List<String> keys});
+
+  /// Files sent and received, finished, newest first (kept across
+  /// restarts).
+  List<HistoryEntry> history();
 
   /// Answer `AppEvent::HotspotWanted`: the hotspot's name and passphrase,
   /// or no `ssid` if it couldn't start.
@@ -421,6 +430,89 @@ class DeviceInfo {
           clipboard == other.clipboard &&
           cable == other.cable &&
           connected == other.connected;
+}
+
+/// A file sent or received, for the Activity screen (kept across
+/// restarts; see `crate::history`). Times are milliseconds since 1970.
+class HistoryEntry {
+  /// Unique, for `forget_history`.
+  final String key;
+
+  /// Files of one send share it (with the same device and direction).
+  final PlatformInt64 group;
+  final String deviceId;
+
+  /// The device's name when it started.
+  final String deviceName;
+  final bool incoming;
+  final String fileName;
+  final PlatformInt64 size;
+  final PlatformInt64 startedMs;
+  final PlatformInt64 endedMs;
+
+  /// "done", or why not (the core's words: "they declined", "cancelled"...).
+  final String outcome;
+
+  /// The receiver's user was asked (rather than it being accepted
+  /// automatically).
+  final bool asked;
+
+  /// Outgoing: they said yes.
+  final bool accepted;
+
+  /// The saved file (incoming) or the source (outgoing), if done.
+  final String path;
+
+  const HistoryEntry({
+    required this.key,
+    required this.group,
+    required this.deviceId,
+    required this.deviceName,
+    required this.incoming,
+    required this.fileName,
+    required this.size,
+    required this.startedMs,
+    required this.endedMs,
+    required this.outcome,
+    required this.asked,
+    required this.accepted,
+    required this.path,
+  });
+
+  @override
+  int get hashCode =>
+      key.hashCode ^
+      group.hashCode ^
+      deviceId.hashCode ^
+      deviceName.hashCode ^
+      incoming.hashCode ^
+      fileName.hashCode ^
+      size.hashCode ^
+      startedMs.hashCode ^
+      endedMs.hashCode ^
+      outcome.hashCode ^
+      asked.hashCode ^
+      accepted.hashCode ^
+      path.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HistoryEntry &&
+          runtimeType == other.runtimeType &&
+          key == other.key &&
+          group == other.group &&
+          deviceId == other.deviceId &&
+          deviceName == other.deviceName &&
+          incoming == other.incoming &&
+          fileName == other.fileName &&
+          size == other.size &&
+          startedMs == other.startedMs &&
+          endedMs == other.endedMs &&
+          outcome == other.outcome &&
+          asked == other.asked &&
+          accepted == other.accepted &&
+          path == other.path;
 }
 
 /// The path to a paired device right now (`NudgeApp::check_link`).

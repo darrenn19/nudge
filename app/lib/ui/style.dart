@@ -122,7 +122,10 @@ class _AmbientClock extends ChangeNotifier {
     // nothing to draw, so don't tick.
     AppLifecycleListener(
       onStateChange: (state) {
-        _visible = state == AppLifecycleState.resumed || state == AppLifecycleState.inactive;
+        // A computer's window left open behind others ("inactive") kept
+        // redrawing: 10% of a core for nothing. It holds still instead.
+        final desktop = Platform.isWindows || Platform.isMacOS || Platform.isLinux;
+        _visible = state == AppLifecycleState.resumed || (!desktop && state == AppLifecycleState.inactive);
         _run();
       },
     );

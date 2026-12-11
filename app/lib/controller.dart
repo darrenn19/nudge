@@ -148,7 +148,7 @@ class Transfer implements TransferView {
       return switch (error) {
         'they declined' || 'you declined' => 'Declined',
         'no answer' => 'No answer',
-        'cancelled' => 'Cancelled',
+        'cancelled' => 'You cancelled',
         'they cancelled' => 'They cancelled',
         'sharing was stopped' => 'Sharing stopped',
         'the browser stopped downloading' => 'Download stopped',
@@ -160,10 +160,10 @@ class Transfer implements TransferView {
       return state == TransferState.done ? 'Received' : 'Receiving';
     }
     if (awaitingAnswer) return 'Sent · waiting';
-    if (state == TransferState.done) return pending ? 'Accepted · delivered' : 'Delivered';
+    if (state == TransferState.done) return pending ? 'Request accepted · delivered' : 'Delivered';
     if (finishing) return 'Finishing';
     if (queued) return 'Waiting to send';
-    return accepted && pending ? 'Accepted · sending' : 'Sending';
+    return accepted && pending ? 'Request accepted · sending' : 'Sending';
   }
 
   @override
@@ -354,6 +354,7 @@ class NudgeController extends ChangeNotifier {
       _mirrors[m.id] = m.deviceId;
     }
     webShareUrl = app.webShareUrl();
+    history = app.history();
     _loadOrder();
     _loadTarget();
     _loadWhenLocked();
@@ -738,6 +739,23 @@ class NudgeController extends ChangeNotifier {
 
   void clearFinished() {
     transfers.removeWhere((t) => t.state != TransferState.running);
+    app.clearHistory();
+    history = const [];
+    notifyListeners();
+  }
+
+  /// Files sent and received, finished, newest first, kept across
+  /// restarts (the core records them, window or not). See [forget].
+  List<HistoryEntry> history = const [];
+
+  /// Remove [entries] from [history].
+  void forget(List<HistoryEntry> entries) {
+    final keys = {for (final e in entries) e.key};
+    app.forgetHistory(keys: keys.toList());
+    history = [
+      for (final e in history)
+        if (!keys.contains(e.key)) e,
+    ];
     notifyListeners();
   }
 
@@ -749,6 +767,8 @@ class NudgeController extends ChangeNotifier {
   }
 
   void _onEvent(AppEvent event) {
+    // The core has recorded a finished file by now.
+    if (event is AppEvent_TransferDone || event is AppEvent_TransferFailed) history = app.history();
     switch (event) {
       case AppEvent_DevicesChanged():
         devices = app.devices();
@@ -880,7 +900,9 @@ class NudgeController extends ChangeNotifier {
         final t = _transfer(id);
         if (t == null) return;
         t.accepted = true;
-        _tellAnswer(t, Answer.accepted);
+        // Only news if they were asked: a device set to always accept
+        // accepts every time, so there's nothing to tell.
+        if (t.pending) _tellAnswer(t, Answer.accepted);
       case AppEvent_TransferFailed(:final id, :final error):
         final t = _transfer(id);
         if (t == null) return;

@@ -249,7 +249,8 @@ mod tests {
             .parse()
             .unwrap();
         let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
-        s.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], 0)).into()).unwrap();
+        s.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], 0)).into())
+            .unwrap();
         super::mark_socket(&s);
         s.set_nonblocking(true).unwrap();
         let socket = tokio::net::UdpSocket::from_std(s.into()).unwrap();

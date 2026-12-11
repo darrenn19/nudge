@@ -13,13 +13,15 @@ mod media;
 mod chrome;
 mod control;
 mod game;
+mod helper;
 mod settings;
 mod touchpad;
 mod video;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -79,8 +81,34 @@ impl Drop for Wake {
     }
 }
 
-/// Opens a window showing `session` (the other device's screen).
-pub(crate) fn show(mut session: Session, title: String) {
+/// The newest window asked for: an older one closes itself.
+static NEWEST: AtomicU64 = AtomicU64::new(0);
+
+/// Held by the window there is, until it and its session are over. What the
+/// window shows about the phone (its shape, buttons, notices) is kept once,
+/// so two phones' windows must never overlap.
+static ONE: Mutex<()> = Mutex::new(());
+
+/// Opens a window showing `session` (the other device's screen), in place of
+/// the one that's open, if any: showing another phone switches to it.
+pub(crate) fn show(session: Session, title: String) {
+    helper::ensure();
+    let number = NEWEST.fetch_add(1, SeqCst) + 1;
+    std::thread::Builder::new()
+        .name("nudge-mirror".into())
+        .spawn(move || {
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            // Another was asked for while the last one was closing.
+            if NEWEST.load(SeqCst) == number {
+                run(session, &title, number);
+            } else {
+                session.close();
+            }
+        })
+        .expect("couldn't start the mirror window");
+}
+
+fn run(mut session: Session, title: &str, number: u64) {
     let wake = match Wake::new() {
         Ok(w) => Arc::new(w),
         Err(e) => {
@@ -96,11 +124,16 @@ pub(crate) fn show(mut session: Session, title: String) {
     // From the window: mouse and keyboard, for the phone (`control`).
     let (input_tx, mut input_rx) = tokio_mpsc::unbounded_channel::<Input>();
     let epoch = session.instant_of(0);
+    let (over, is_over) = mpsc::channel::<()>();
     // Not the last phone's: this one says its own (`Input::Screen`).
     chrome::set_screen(None);
     chrome::set_buttons(Vec::new());
     chrome::set_recording(false);
     chrome::set_rotatable(true);
+    chrome::set_notice(chrome::Notice::None);
+    audio::set_stays(String::new());
+    media::set_playing(false);
+    control::set_sender(input_tx);
 
     runtime().spawn(async move {
         // The phone's sound, once it sends some (`audio`).
@@ -218,27 +251,25 @@ pub(crate) fn show(mut session: Session, title: String) {
         );
         session.close();
         woken.signal(); // the window notices the end
+        drop(speaker);
+        let _ = over.send(());
     });
 
-    std::thread::Builder::new()
-        .name("nudge-mirror".into())
-        .spawn(move || {
-            control::set_sender(input_tx);
-            audio::set_stays(String::new());
-            chrome::set_notice(chrome::Notice::None);
-            // The settings it had last time (full screen and on top: `video`).
-            if audio::wanted() {
-                control::send_input(Input::Audio(true));
-            }
-            if settings::get().game {
-                control::toggle_game();
-            }
-            if let Err(e) = window_loop(&title, frames_rx, &back, epoch, &wake) {
-                log::warn!("mirror window: {e}");
-            }
-            let _ = back.send(false);
-        })
-        .expect("couldn't start the mirror window");
+    // The settings it had last time (full screen and on top: `video`).
+    if audio::wanted() {
+        control::send_input(Input::Audio(true));
+    }
+    if settings::get().game {
+        control::toggle_game();
+    }
+    if let Err(e) = window_loop(title, frames_rx, &back, epoch, &wake, number) {
+        log::warn!("mirror window: {e}");
+    }
+    let _ = back.send(false);
+    // The next one starts with nothing left of this one.
+    if is_over.recv_timeout(Duration::from_secs(3)).is_err() {
+        log::warn!("mirror: the session is slow to end");
+    }
 }
 
 fn window_loop(
@@ -247,6 +278,7 @@ fn window_loop(
     back: &tokio_mpsc::UnboundedSender<bool>,
     epoch: Instant,
     wake: &Wake,
+    number: u64,
 ) -> windows::core::Result<()> {
     let video = video::Video::new(title)?;
     PLAYER.set(Some(Player {
@@ -259,6 +291,10 @@ fn window_loop(
         on_screen: VecDeque::new(),
     }));
     while video::pump() {
+        if NEWEST.load(SeqCst) != number {
+            log::info!("mirror window: another device is shown instead");
+            break;
+        }
         control::tick();
         media::tick(control::window());
         chrome::tick();
@@ -538,4 +574,66 @@ fn brief(v: &mut [u64]) -> String {
     v.sort_unstable();
     let p = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize] as f64 / 1000.0;
     format!("{:.1} / {:.1} / {:.1}", p(0.5), p(0.95), p(1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nudge_core::realtime::{Config, OutFrame};
+    use nudge_core::{Identity, Tls, TrustedPeers};
+    use tokio::net::{TcpListener, TcpStream};
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+    use windows::core::{HSTRING, w};
+
+    async fn sessions() -> (Session, Session) {
+        let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let ta = Tls::new(&a, TrustedPeers::new([b.fingerprint()])).unwrap();
+        let tb = Tls::new(&b, TrustedPeers::new([a.fingerprint()])).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let phone = tokio::spawn(async move {
+            let (s, _) = tb.accept(listener.accept().await.unwrap().0).await.unwrap();
+            Session::accept(s, Config::default()).await.unwrap()
+        });
+        let (s, _) = ta.connect(TcpStream::connect(addr).await.unwrap()).await.unwrap();
+        (Session::open(s, Config::default()).await.unwrap(), phone.await.unwrap())
+    }
+
+    /// Opens real windows: showing another phone closes the first one's
+    /// window and tells it to stop, over and over, also without a pause.
+    #[test]
+    #[ignore = "opens windows"]
+    fn showing_another_phone_switches_to_it() {
+        // Windows with this title, shown by some thread.
+        let open = |n: usize| unsafe {
+            FindWindowW(w!("NudgeMirror"), &HSTRING::from(format!("Switch test {n}"))).is_ok_and(|h| !h.is_invalid())
+        };
+        let phones: Vec<_> = (0..8)
+            .map(|n| {
+                let (pc, mut phone) = runtime().block_on(sessions());
+                show(pc, format!("Switch test {n}"));
+                let (tx, ended) = mpsc::channel();
+                runtime().spawn(async move {
+                    while !matches!(phone.next_event().await, Some(Event::Closed) | None) {
+                        let data = vec![0; 100];
+                        let _ = phone.send(OutFrame { stream: 0, data, key: true, intra_refresh: false, capture_us: phone.now_us() });
+                    }
+                    let _ = tx.send(());
+                });
+                // The last few come while the one before is still opening.
+                if n < 4 {
+                    std::thread::sleep(Duration::from_secs(2));
+                    assert!(open(n), "window {n} isn't open");
+                    assert!((0..n).all(|k| !open(k)), "an older window is still open");
+                }
+                ended
+            })
+            .collect();
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(open(7) && (0..7).all(|k| !open(k)));
+        for (n, ended) in phones.iter().enumerate() {
+            let told = ended.recv_timeout(Duration::from_secs(if n < 7 { 3 } else { 1 })).is_ok();
+            assert_eq!(told, n < 7, "phone {n}");
+        }
+    }
 }

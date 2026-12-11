@@ -14,9 +14,11 @@ import '../controller.dart';
 import '../format.dart';
 import '../platform.dart';
 import '../src/rust/api/nudge.dart';
+import 'activity.dart';
 import 'connection.dart';
 import 'pair.dart';
 import 'send_sheet.dart';
+import 'settings.dart';
 import 'style.dart';
 import 'web_share.dart';
 
@@ -78,7 +80,7 @@ class _HomeScreenState extends State<HomeScreen> {
       if (!mounted) return;
       switch (answer) {
         case Answer.accepted:
-          showToast(context, '$name accepted', icon: CupertinoIcons.checkmark_circle);
+          showToast(context, 'Request accepted by $name', icon: CupertinoIcons.checkmark_circle);
         case Answer.declined:
           showToast(context, '$name declined', icon: CupertinoIcons.xmark_circle);
         case Answer.noAnswer:
@@ -306,8 +308,9 @@ class _HomeScreenState extends State<HomeScreen> {
       context,
       title: "${d.name} isn't nearby",
       subtitle:
-          "It hasn't been seen on this Wi-Fi just now. It may be asleep, switched off, "
-          'or on another network.'
+          "It doesn't answer just now. It may be asleep, switched off, or on another network. "
+          'Nudge keeps trying. On the same Wi-Fi and still not here? Scan the code on its Pair '
+          'screen once (it stays paired): some school and work networks hide devices from each other.'
           '${d.reachable ? ' A sleeping phone usually still receives.' : ''}'
           // After a restart, Android keeps Nudge's storage locked (and Nudge
           // stopped) until the phone is unlocked once.
@@ -349,6 +352,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
   bool _guiding = false;
 
+  /// Permissions and Nudge's own choices.
+  Future<void> _openSettings() =>
+      Navigator.of(context).push(nudgeRoute((_) => SettingsScreen(controller: controller)));
+
   /// Put devices in the order you want them.
   void _arrange() {
     showGlassSheet<void>(context, (_) => _ArrangeSheet(controller: controller));
@@ -388,19 +395,19 @@ class _HomeScreenState extends State<HomeScreen> {
         MenuItem(
           label: 'Files while locked: ${controller.whenLocked.label}',
           icon: CupertinoIcons.lock,
-          onTap: _chooseWhenLocked,
+          onTap: () => chooseWhenLocked(context, controller),
         ),
         if (instant != null)
           MenuItem(
             label: 'Instant clipboard: ${instant.running ? 'On' : 'Set up'}',
             icon: CupertinoIcons.doc_on_clipboard,
-            onTap: () => unawaited(_setUpInstantClipboard()),
+            onTap: () => unawaited(showInstantClipboardSetup(context)),
           ),
         if (controller.pairedDevices.length > 1)
           MenuItem(
             label: 'Default device: ${controller.defaultDevice?.name ?? 'None'}',
             icon: CupertinoIcons.pin,
-            onTap: _chooseDefault,
+            onTap: () => chooseDefaultDevice(context, controller),
           ),
       ],
     );
@@ -468,120 +475,6 @@ class _HomeScreenState extends State<HomeScreen> {
           destructive: true,
           onTap: controller.stopWebShare,
         ),
-      ],
-    );
-  }
-
-  /// Pick the default device, or none (then the current device is used).
-  void _chooseDefault() {
-    final chosen = controller.defaultDevice;
-    IconData mark(bool on) => on ? CupertinoIcons.checkmark_circle_fill : CupertinoIcons.circle;
-    showMenuSheet(
-      context,
-      title: 'Default device',
-      subtitle: isPhone
-          ? '"Send latest" always sends here. With none, it sends to the current device: '
-                'the one you last swiped to.'
-          : 'Nudge opens on it. With none, it opens on the device you last chose.',
-      items: [
-        MenuItem(
-          label: 'None (use the current device)',
-          icon: mark(chosen == null),
-          onTap: () => controller.setDefault(null),
-        ),
-        for (final d in controller.pairedDevices)
-          MenuItem(
-            label: d.name,
-            icon: mark(chosen?.id == d.id),
-            onTap: () => controller.setDefault(d),
-          ),
-      ],
-    );
-  }
-
-  /// Android: what copying on the phone sending at once (Nudge in the
-  /// background) needs. Android doesn't allow it normally, so two switches,
-  /// each set once: "Appear on top" (to read the clipboard for a split
-  /// second) and Nudge's Accessibility switch (to notice the copy). The
-  /// older way, the system log, needs a computer and asks again after every
-  /// restart: offered only while the Accessibility switch is off.
-  Future<void> _setUpInstantClipboard() async {
-    final s = await instantClipboard();
-    if (s == null || !mounted) return;
-    final on = s.running;
-    IconData mark(bool done) => done ? CupertinoIcons.checkmark_circle_fill : CupertinoIcons.circle;
-    await showMenuSheet(
-      context,
-      title: 'Instant clipboard',
-      subtitle: on
-          ? 'On: text and images you copy go straight to your devices that share the clipboard, '
-                'with Nudge in the background. Private text (like passwords) stays here.'
-          : 'Android only lets the app on screen read the clipboard. Nudge notices when you '
-                'tap Copy, then takes focus for a split second with an invisible window to read '
-                'it. Two switches, set once.',
-      items: [
-        MenuItem(
-          label: '1. Allow "Appear on top"',
-          icon: mark(s.overlay),
-          onTap: () => unawaited(openOverlaySettings()),
-        ),
-        MenuItem(
-          label: s.accessibility ? '2. Accessibility: on' : '2. Turn on Nudge in Accessibility',
-          icon: mark(s.accessibility),
-          onTap: s.accessibility ? null : () => unawaited(openAccessibilitySettings()),
-        ),
-        if (!s.accessibility) ...[
-          MenuItem(
-            label: s.logs
-                ? 'Or: log permission granted (asks after restarts)'
-                : 'Or: copy the log command for a computer',
-            icon: mark(s.logs),
-            onTap: s.logs
-                ? null
-                : () async {
-                    await Clipboard.setData(const ClipboardData(text: instantClipboardCommand));
-                    if (mounted) {
-                      showToast(
-                        context,
-                        'Copied. With the phone plugged into a computer (USB debugging on), '
-                        'run it there once',
-                      );
-                    }
-                  },
-          ),
-          if (s.overlay && s.logs)
-            MenuItem(
-              label: s.running ? 'Log access: allowed' : 'Allow log access',
-              icon: mark(s.running),
-              onTap: s.running
-                  ? null
-                  : () {
-                      unawaited(startInstantClipboard());
-                      showToast(context, 'Tap "Allow" when Android asks about device logs');
-                    },
-            ),
-        ],
-      ],
-    );
-  }
-
-  /// Who may send while this device is locked.
-  void _chooseWhenLocked() {
-    showMenuSheet(
-      context,
-      title: 'Accept files while locked',
-      subtitle: isPhone
-          ? 'While the phone is locked or its screen is off.'
-          : 'While this PC is locked.',
-      items: [
-        for (final choice in WhenLocked.values)
-          MenuItem(
-            label: choice.label,
-            icon: choice == controller.whenLocked
-                ? CupertinoIcons.checkmark_circle_fill
-                : CupertinoIcons.circle,
-            onTap: () => controller.setWhenLocked(choice),
-          ),
       ],
     );
   }
@@ -832,6 +725,12 @@ class _HomeScreenState extends State<HomeScreen> {
                       icon: CupertinoIcons.qrcode,
                       tooltip: 'Pair a device',
                       onTap: _openPairing,
+                    ),
+                    const SizedBox(width: 10),
+                    GlassIconButton(
+                      icon: CupertinoIcons.gear,
+                      tooltip: 'Settings',
+                      onTap: _openSettings,
                     ),
                   ],
                 ),
@@ -1785,13 +1684,13 @@ class _DevicePageState extends State<_DevicePage> with TickerProviderStateMixin 
     if (rest.any((t) => t.active)) return;
     _seen = last.id;
     if (last.state == TransferState.failed && last.error == 'cancelled') {
-      _show('Cancelled', Palette.text);
+      _show('You cancelled', Palette.text);
     } else if (last.state == TransferState.failed) {
       _show(last.outcome, Palette.bad, tint: Palette.bad, bad: true);
     } else if (last.incoming) {
       _show('Received', Palette.good, tint: Palette.good);
     } else {
-      _show(last.pending ? 'Accepted' : 'Sent', Palette.good, tint: Palette.good);
+      _show(last.pending ? 'Request accepted' : 'Sent', Palette.good, tint: Palette.good);
     }
   }
 
@@ -2662,60 +2561,82 @@ Future<void> showActivity(BuildContext context, NudgeController controller) {
     (context) => ListenableBuilder(
       listenable: controller,
       builder: (context, _) {
-        final transfers = controller.transfers.take(30).toList();
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(20, 12, 12, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  const Expanded(child: Text('Activity', style: Fonts.title)),
-                  if (transfers.any((t) => t.state != TransferState.running))
-                    CupertinoButton(
-                      onPressed: controller.clearFinished,
-                      child: const Text('Clear', style: TextStyle(color: Palette.accent)),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              if (transfers.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 40),
-                  child: Text('Nothing yet', style: Fonts.body),
-                )
-              else
-                Flexible(
-                  child: ListView(
-                    shrinkWrap: true,
-                    physics: const BouncingScrollPhysics(),
-                    children: [
-                      for (final t in transfers)
-                        // Swipe a finished one away (or tap its ×).
-                        t.state == TransferState.running
-                            ? _TransferRow(transfer: t, controller: controller)
-                            : Dismissible(
-                                key: ValueKey('transfer-${t.id}'),
-                                direction: DismissDirection.endToStart,
-                                onDismissed: (_) => controller.removeTransfer(t),
-                                background: Container(
-                                  alignment: Alignment.centerRight,
-                                  padding: const EdgeInsets.only(right: 16),
-                                  child: const Icon(
-                                    CupertinoIcons.trash,
-                                    color: Palette.bad,
-                                    size: 20,
-                                  ),
-                                ),
-                                child: _TransferRow(transfer: t, controller: controller),
-                              ),
-                    ],
-                  ),
+        // Under way: from memory, with progress and Cancel. Finished: the
+        // kept history, by day.
+        final live = controller.transfers.where((t) => t.state == TransferState.running).toList();
+        final history = historySections(context, controller);
+        return ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.8),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 12, 16, 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    const Expanded(child: Text('Activity', style: Fonts.title)),
+                    if (history.isNotEmpty)
+                      CupertinoButton(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        onPressed: () async {
+                          final ok = await confirm(
+                            context,
+                            title: 'Clear activity?',
+                            message: 'The list is cleared on this device. Received files stay where they are.',
+                            action: 'Clear',
+                            destructive: true,
+                          );
+                          if (ok) controller.clearFinished();
+                        },
+                        child: const Text('Clear', style: TextStyle(color: Palette.accent)),
+                      ),
+                  ],
                 ),
-            ],
+                const SizedBox(height: 4),
+                if (live.isEmpty && history.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 48),
+                    child: Text(
+                      'Files you send and receive show up here',
+                      textAlign: TextAlign.center,
+                      style: Fonts.body,
+                    ),
+                  )
+                else
+                  Flexible(
+                    child: ListView(
+                      shrinkWrap: true,
+                      physics: const BouncingScrollPhysics(),
+                      children: [
+                        if (live.isNotEmpty) ...[
+                          const _ActivityHeading('Now'),
+                          for (final t in live) _TransferRow(transfer: t, controller: controller),
+                        ],
+                        ...history,
+                      ],
+                    ),
+                  ),
+              ],
+            ),
           ),
         );
       },
+    ),
+  );
+}
+
+class _ActivityHeading extends StatelessWidget {
+  const _ActivityHeading(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(4, 4, 4, 6),
+    child: Text(
+      text.toUpperCase(),
+      style: const TextStyle(color: Palette.muted, fontSize: 12, fontWeight: FontWeight.w600, letterSpacing: 0.8),
     ),
   );
 }
@@ -2737,7 +2658,7 @@ class _TransferRow extends StatelessWidget {
       _ when t.queued => 'Waiting to send · to $peer',
       _ when t.finishing => 'Finishing · ${t.incoming ? 'from' : 'to'} $peer',
       TransferState.running => [
-        if (t.accepted && t.pending) 'Accepted',
+        if (t.accepted && t.pending) 'Request accepted',
         '${t.incoming ? 'From' : 'To'} $peer',
         if (t.bytesPerSec > 0) formatSpeed(t.bytesPerSec),
         if (t.remaining case final left?) '${formatDuration(left)} left',

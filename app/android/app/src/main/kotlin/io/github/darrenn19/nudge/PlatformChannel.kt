@@ -30,6 +30,9 @@ class PlatformChannel(private val context: Context) : MethodChannel.MethodCallHa
                     "running" to ClipWatch.running(context),
                 ),
             )
+            "permissions" -> result.success(Permissions.status(context))
+            "openPermission" -> result.success(Permissions.open(context, call.argument<String>("key") ?: ""))
+            "appVersion" -> result.success(Permissions.version(context))
             "openAccessibilitySettings" -> {
                 val intent = ControlService.settingsIntent(context)
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)

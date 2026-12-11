@@ -1134,7 +1134,10 @@ fn answer_word(answer: Verdict) -> &'static str {
         Verdict::Yes => "accepted",
         Verdict::No => "declined",
         Verdict::Lapsed => "none",
-        Verdict::SenderCancelled | Verdict::ReceiverCancelled => "cancelled",
+        // The page asked, so it's the sender: "cancelled" is the page's
+        // own cancel, "they cancelled" the app's.
+        Verdict::SenderCancelled => "cancelled",
+        Verdict::ReceiverCancelled => "they cancelled",
     }
 }
 

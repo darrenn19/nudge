@@ -114,6 +114,9 @@ object Core {
     /** Locked or screen off: the screen is never shared meanwhile. */
     @JvmStatic external fun setScreenLocked(locked: Boolean)
 
+    /** Screen off: the core looks for devices less often; on again: at once. */
+    @JvmStatic external fun setAsleep(asleep: Boolean)
+
     /** "usual", "ask" or "refuse". */
     @JvmStatic external fun setReceiving(mode: String)
 

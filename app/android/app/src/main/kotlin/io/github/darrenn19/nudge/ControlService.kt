@@ -43,23 +43,9 @@ import java.text.BreakIterator
  *
  * Everything runs on one thread of its own ([handler]).
  */
-class ControlService : AccessibilityService() {
+class ControlService : AccessibilityService(), ControlTarget {
     companion object {
         private const val TAG = "Nudge"
-
-        /** Screen orientations that don't turn with the phone (`ActivityInfo.SCREEN_ORIENTATION_*`). */
-        private val FIXED_ORIENTATIONS = setOf(
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_NOSENSOR,
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT,
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE,
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT,
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE,
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT,
-            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LOCKED,
-        )
 
         /** Connected and ready, or null (switched off in Settings). */
         @Volatile
@@ -130,6 +116,23 @@ class ControlService : AccessibilityService() {
 
         /** One wheel notch (120 units) moves the content this far. */
         private const val NOTCH_DP = 64f
+
+        /** A gesture Android said nothing about for this long is given up on (ours take a few ms each). */
+        private const val LOST_GESTURE_MS = 1500L
+
+        /**
+         * Switched on in Settings, but Android hasn't connected it: an update
+         * can leave it so (Android stops the app while starting the service,
+         * and then waits for it for good). Off and on again connects it.
+         */
+        fun stuck(context: Context): Boolean {
+            if (instance != null) return false
+            val me = ComponentName(context, ControlService::class.java)
+            val on = runCatching {
+                Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+            }.getOrNull() ?: return false
+            return on.split(':').any { ComponentName.unflattenFromString(it) == me }
+        }
 
         /** Scrolling stops (the finger lifts) after this long without wheel input. */
         private const val SCROLL_IDLE_MS = 150L
@@ -246,10 +249,10 @@ class ControlService : AccessibilityService() {
         val front = findFrontApp()?.id ?: pkg?.takeIf { it != packageName } ?: return
         // The screen the event names, if it's the front app's; else (a
         // game drawing natively, a popup) the app's main screen.
-        var fixed = if (pkg == front && cls != null) orientationFixed(pkg, cls) else null
+        var fixed = if (pkg == front && cls != null) screens.fixed(pkg, cls) else null
         var what = "$pkg/$cls"
         if (fixed == null) {
-            fixed = mainOrientationFixed(front)
+            fixed = screens.mainFixed(front)
             what = "$front (its main screen)"
         }
         val isFixed = fixed ?: false // unknown: as if it turns
@@ -261,37 +264,9 @@ class ControlService : AccessibilityService() {
         onFrontFixed?.invoke(isFixed)
     }
 
-    /** [orientationFixed] for [pkg]'s main screen (the one its icon opens). */
-    private fun mainOrientationFixed(pkg: String): Boolean? {
-        if (pkg == homePackage) return true
-        val main = packageManager.getLaunchIntentForPackage(pkg)?.component ?: return null
-        return orientationFixed(main.packageName, main.className)
-    }
+    private val screens by lazy { Front(this) }
 
-    /**
-     * Whether the screen in front keeps one orientation: true (portrait or
-     * landscape only), false (it turns), null if [cls] isn't one of [pkg]'s
-     * screens (a dialog, a popup: the screen under it still counts). From
-     * what the screen declares; the home screen counts as upright (One UI
-     * asks for that at run time).
-     */
-    private fun orientationFixed(pkg: String, cls: String): Boolean? {
-        if (pkg == homePackage) return true
-        fun info(c: String) = runCatching {
-            packageManager.getActivityInfo(android.content.ComponentName(pkg, c), 0)
-        }.getOrNull()
-        var info = info(cls) ?: return null
-        // An alias (a launcher icon's, often): the screen it stands for.
-        info.targetActivity?.let { target -> info(target)?.let { info = it } }
-        return info.screenOrientation in FIXED_ORIENTATIONS
-    }
-
-    private val homePackage: String? by lazy {
-        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-        packageManager.resolveActivity(home, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
-    }
-
-    /** The screen in front keeps one orientation; null until known (see [orientationFixed]). */
+    /** The screen in front keeps one orientation; null until known (see [Front]). */
     @Volatile
     var frontFixed: Boolean? = null
         private set
@@ -359,38 +334,38 @@ class ControlService : AccessibilityService() {
      * A touch by finger [pointer] (0 the mouse, 1 the game-mode joystick, 2+ game-mode key buttons):
      * [action] 0 down, 1 move, 2 up, 3 cancel; [x], [y] 0..1 across the screen.
      */
-    fun touch(pointer: Int, action: Int, x: Float, y: Float) = act { onTouch(pointer, action, x, y) }
+    override fun touch(pointer: Int, action: Int, x: Float, y: Float) = act { onTouch(pointer, action, x, y) }
 
     /** Wheel scrolling at ([x], [y]); [dx], [dy] in 1/120 notch, positive dy = wheel away from the user. */
-    fun scroll(x: Float, y: Float, dx: Int, dy: Int) = act { onScroll(x, y, dx, dy) }
+    override fun scroll(x: Float, y: Float, dx: Int, dy: Int) = act { onScroll(x, y, dx, dy) }
 
     /** Touchpad scrolling at ([x], [y]): the content dragged by [fx], [fy] of the screen's width and height. */
-    fun pan(x: Float, y: Float, fx: Float, fy: Float) = act { onPan(x, y, fx, fy) }
+    override fun pan(x: Float, y: Float, fx: Float, fy: Float) = act { onPan(x, y, fx, fy) }
 
     /**
      * Touchpad swipe measured on the touchpad: its fingers moved [dxMm],
      * [dyMm]. The finger here moves the same distance on this screen, so it
      * feels as swiping on the phone. 0, 0: the fingers rest on the pad.
      */
-    fun swipe(x: Float, y: Float, dxMm: Float, dyMm: Float) = act { onSwipe(x, y, dxMm, dyMm) }
+    override fun swipe(x: Float, y: Float, dxMm: Float, dyMm: Float) = act { onSwipe(x, y, dxMm, dyMm) }
 
     /** A right click: what a long press does there ([onLongPress]). */
-    fun longPress(x: Float, y: Float) = act { onLongPress(x, y) }
+    override fun longPress(x: Float, y: Float) = act { onLongPress(x, y) }
 
     /** Two fingers around a point, compared with the pinch's start ([onPinch]). */
-    fun pinch(x: Float, y: Float, scale: Float, angle: Float, dxMm: Float, dyMm: Float) =
+    override fun pinch(x: Float, y: Float, scale: Float, angle: Float, dxMm: Float, dyMm: Float) =
         act { onPinch(x, y, scale, angle, dxMm, dyMm) }
 
     /** The PC's fingers left the touchpad. */
-    fun panEnd() = act { onPanEnd() }
+    override fun panEnd() = act { onPanEnd() }
 
     /** A key, with [mods]: 1 Shift, 2 Ctrl. */
-    fun key(key: Int, mods: Int) = act { onKey(key, mods) }
+    override fun key(key: Int, mods: Int) = act { onKey(key, mods) }
 
-    fun text(text: String) = enqueue(Job.Typed(text))
+    override fun text(text: String) = enqueue(Job.Typed(text))
 
     /** The session ended: let go of anything held. */
-    fun release() = act {
+    override fun release() = act {
         for ((id, f) in fingers) {
             if (id < SCROLL_FINGER && f.down) lift(f)
         }
@@ -433,7 +408,7 @@ class ControlService : AccessibilityService() {
     }
 
     /** Lifts fingers whose "up" never came ([RemoteControl] checks). */
-    fun liftIfQuiet(quietMs: Long) = act {
+    override fun liftIfQuiet(quietMs: Long) = act {
         val now = SystemClock.uptimeMillis()
         for ((id, f) in fingers) {
             if (id < SCROLL_FINGER && f.down && now - f.heardAt >= quietMs) {
@@ -481,6 +456,10 @@ class ControlService : AccessibilityService() {
 
     private val fingers = HashMap<Int, Finger>()
     private var inFlight = false
+
+    /** The last gesture's number, and when it was handed to Android. */
+    private var gesture = 0
+    private var flownAt = 0L
 
     /** The scrolling finger: down, where it is, where it started. */
     private var scrolling = false
@@ -971,8 +950,15 @@ class ControlService : AccessibilityService() {
      * with nothing to do hold still. A gesture while one plays would cancel it.
      */
     private fun pump() {
-        if (inFlight) return
         val now = SystemClock.uptimeMillis()
+        if (inFlight) {
+            // Android never said how the last one ended: without this, no
+            // touch would get through again until the service restarts.
+            if (now - flownAt < LOST_GESTURE_MS) return
+            Log.w(TAG, "control: no word about a gesture for ${now - flownAt} ms; going on without it")
+            inFlight = false
+            fingers.values.forEach { it.stroke = null }
+        }
         val parts = mutableListOf<Part>()
         // The longest any input in this gesture waited, for the timings log.
         var oldest = now
@@ -1062,11 +1048,14 @@ class ControlService : AccessibilityService() {
         val builder = GestureDescription.Builder()
         parts.take(GestureDescription.getMaxStrokeCount()).forEach { builder.addStroke(it.stroke) }
         inFlight = true
+        flownAt = now
+        val number = ++gesture
         timings.waited(now - oldest)
         // For the log if it's cancelled: fingers starting vs carrying on.
         val mix = "${parts.count { it.finger.stroke == null }} new, ${parts.count { it.finger.stroke != null }} continued"
         val ok = dispatchGesture(builder.build(), object : GestureResultCallback() {
             override fun onCompleted(g: GestureDescription?) {
+                if (number != gesture) return // given up on
                 timings.played(SystemClock.uptimeMillis() - now, cancelled = false)
                 inFlight = false
                 parts.forEach { it.finger.stroke = if (it.held) it.stroke else null }
@@ -1074,6 +1063,7 @@ class ControlService : AccessibilityService() {
             }
 
             override fun onCancelled(g: GestureDescription?) {
+                if (number != gesture) return
                 timings.played(SystemClock.uptimeMillis() - now, cancelled = true)
                 // Usually someone touched the phone itself (or Android cut it
                 // short): every finger is off the screen now. Their touch
@@ -1107,6 +1097,7 @@ class ControlService : AccessibilityService() {
             }
         }, handler)
         if (!ok) {
+            Log.w(TAG, "control: Android refused a gesture")
             inFlight = false
             fingers.values.forEach { it.stroke = null }
         }

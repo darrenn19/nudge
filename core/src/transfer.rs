@@ -386,6 +386,7 @@ where
             }
             Response::Accept { .. } => return Err(Error::Protocol("invalid resume offset")),
             Response::Reject => return Err(Error::Rejected),
+            Response::NoSpace { needed, free } => return Err(Error::NoSpaceThere { needed, free }),
             Response::Declined => return Err(Error::Declined),
             Response::NoAnswer => return Err(Error::NoAnswer),
             Response::NotPaired => return Err(Error::NotTrustedByPeer),
@@ -647,7 +648,12 @@ where
         modified: offer.modified,
     };
 
-    let (partial, mut file, meta) = match resume::find(dir, &key)? {
+    let found = resume::find(dir, &key)?;
+    if let Some((needed, free)) = no_space(dir, size, pack, found.as_ref()) {
+        let _ = Response::NoSpace { needed, free }.write_to(stream).await;
+        return Err(Error::NoSpace { needed, free });
+    }
+    let (partial, mut file, meta) = match found {
         Some(partial) => {
             let (file, meta) = resume::reopen(&partial, &key)?;
             (partial, file, meta)
@@ -678,6 +684,34 @@ where
             elapsed: start.elapsed(),
         },
     }))
+}
+
+/// `(needed, free)` if the disk holding `dir` hasn't room for what's still
+/// to come of a `size`-byte file (plus a reserve). Checked before any data,
+/// so a full disk says so up front. A pack needs room twice: the pack, then
+/// its files. Where the OS won't say, nothing is checked.
+fn no_space(
+    dir: &Path,
+    size: u64,
+    pack: bool,
+    partial: Option<&resume::Partial>,
+) -> Option<(u64, u64)> {
+    let still_to_come = match partial {
+        // Windows reserved the whole file when it was started.
+        Some(_) if cfg!(windows) => 0,
+        Some(p) => size - (p.chunks_done * CHUNK_SIZE).min(size),
+        None => size,
+    };
+    let needed = if pack {
+        still_to_come + size
+    } else {
+        still_to_come
+    };
+    if needed == 0 {
+        return None;
+    }
+    let free = crate::space::available(dir)?;
+    (free < needed.saturating_add(crate::space::RESERVE)).then_some((needed, free))
 }
 
 /// Receive one transfer into `sink` without saving a file or resume state.

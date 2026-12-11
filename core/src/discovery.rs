@@ -35,7 +35,11 @@ pub const DISCOVERY_PORT: u16 = 47_801;
 pub const BEACON_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A device found only by beacon counts as gone after this long without one.
-const BEACON_EXPIRY: Duration = Duration::from_secs(16);
+/// Wi-Fi drops broadcasts freely: a few lost in a row don't mean it left.
+const BEACON_EXPIRY: Duration = Duration::from_secs(35);
+
+/// How often while this device sleeps (a phone with its screen off).
+const ASLEEP_INTERVAL: Duration = Duration::from_secs(15);
 
 const BEACON_MAGIC: [u8; 4] = *b"NDGD";
 const BEACON_VERSION: u8 = 1;
@@ -185,6 +189,15 @@ impl Refresher {
     pub fn refresh(&self) {
         if let Some(beacon) = &self.0 {
             beacon.send_all(KIND_QUERY);
+        }
+    }
+
+    /// This device sleeps (or woke): say "here" less often, to let it.
+    pub fn set_asleep(&self, asleep: bool) {
+        if let Some(beacon) = &self.0 {
+            beacon
+                .asleep
+                .store(asleep, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -412,6 +425,7 @@ struct Beacon {
     me: Announcement,
     udp_port: u16,
     extra_targets: Vec<SocketAddr>,
+    asleep: std::sync::atomic::AtomicBool,
 }
 
 impl Beacon {
@@ -425,16 +439,25 @@ impl Beacon {
             me: me.clone(),
             udp_port: config.udp_port,
             extra_targets: config.extra_targets.clone(),
+            asleep: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     async fn run(self: Arc<Self>, sightings: mpsc::UnboundedSender<Sighting>) {
         self.send_all(KIND_QUERY);
         let mut tick = tokio::time::interval(BEACON_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut said = Instant::now();
         let mut buf = [0u8; 1024];
         loop {
             tokio::select! {
-                _ = tick.tick() => self.send_all(KIND_ANNOUNCE),
+                _ = tick.tick() => {
+                    let asleep = self.asleep.load(std::sync::atomic::Ordering::Relaxed);
+                    if !asleep || said.elapsed() >= ASLEEP_INTERVAL {
+                        said = Instant::now();
+                        self.send_all(KIND_ANNOUNCE);
+                    }
+                }
                 received = self.socket.recv_from(&mut buf) => {
                     let Ok((len, from)) = received else { continue };
                     let Some((kind, mut peer)) = decode_beacon(&buf[..len]) else { continue };

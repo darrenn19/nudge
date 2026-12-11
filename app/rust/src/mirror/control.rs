@@ -318,7 +318,7 @@ fn explain_setup(phone: &str) {
         "{phone} needs one setting before it can be controlled from here.\n\n\
          On the phone: tap \"Allow control\" on the \"Your screen is being shared\" \
          notification (or Settings > Accessibility > Installed apps > Nudge remote control), \
-         and turn it on.\n\nThen click here again. It's asked only once."
+         and turn it on.\n\nAlready on? Turn it off and on again: an update can leave it stopped. Then click here again."
     );
     std::thread::spawn(move || {
         let text: Vec<u16> = text.encode_utf16().chain([0]).collect();

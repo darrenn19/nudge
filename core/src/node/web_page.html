@@ -546,6 +546,12 @@ function connect() {
   on("sync", sync);
   on("offer", queueOffer);
   on("withdrawn", (d) => {
+    // Only the other device cancelling takes an offer back: say so.
+    const gone = state.offers.find((o) => o.batch === d.batch);
+    if (gone) {
+      for (const f of gone.files) addItem(f.name, "Cancelled by " + state.from, false);
+      flash(state.from + " cancelled", "bad");
+    }
     state.offers = state.offers.filter((o) => o.batch !== d.batch);
     dropAhead(d.batch);
     showNextOffer();
@@ -1009,7 +1015,14 @@ async function sendFiles(files) {
     }
     if (answer === "cancelled" || stopped === "you") {
       stopped = null;
-      flash("Cancelled", "");
+      for (const f of files) addItem(f.name, "You cancelled", false);
+      flash("You cancelled", "");
+      return;
+    }
+    if (answer === "they cancelled" || stopped === "them") {
+      stopped = null;
+      for (const f of files) addItem(f.name, "Cancelled by " + state.from, false);
+      flash(state.from + " cancelled", "bad");
       return;
     }
     if (answer !== "accepted") {
@@ -1046,8 +1059,8 @@ async function sendFiles(files) {
   state.asking = false;
   const say = (what) => { for (const [f] of results) addItem(f.name, what, false); };
   if (stopped === "ended") say("Not sent");
-  else if (stopped === "you" || word === "cancelled") { say("Cancelled"); flash("Cancelled", ""); }
-  else if (stopped === "them" && word !== "accepted") {
+  else if (stopped === "you" || word === "cancelled") { say("You cancelled"); flash("You cancelled", ""); }
+  else if ((stopped === "them" && word !== "accepted") || word === "they cancelled") {
     // They stopped it before deciding: let go of the rest too.
     if (!word) tellCancel("up");
     say("Cancelled by " + state.from);
@@ -1059,10 +1072,11 @@ async function sendFiles(files) {
     let failed = 0;
     for (const [f, ok] of results) {
       if (ok) addItem(f.name, "Sent", true);
-      else if (stopped) addItem(f.name, "Cancelled", false);
+      else if (stopped) addItem(f.name, stopped === "them" ? "Cancelled by " + state.from : "You cancelled", false);
       else { failed++; addItem(f.name, "Didn't send", false); }
     }
-    if (stopped) flash(state.from + " cancelled", "bad");
+    if (stopped === "them") flash(state.from + " cancelled", "bad");
+    else if (stopped) flash("You cancelled", "");
     else if (failed) flash(failed === files.length ? "Failed" : failed + " didn't send", "bad");
     else flash("Sent", "good");
   }
@@ -1131,10 +1145,10 @@ $("cancelAsk").onclick = cancelUp;
 $("cancelUp").onclick = cancelUp;
 // Receiving: this file and the rest still to come.
 $("cancelDown").onclick = () => {
-  for (const f of incoming.values()) addItem(f.name, "Cancelled", false);
+  for (const f of incoming.values()) addItem(f.name, "You cancelled", false);
   incoming.clear();
   run = { total: 0, done: 0, failed: 0 };
-  flash("Cancelled", "");
+  flash("You cancelled", "");
   tellCancel("down");
 };
 

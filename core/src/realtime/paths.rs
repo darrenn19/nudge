@@ -100,7 +100,10 @@ impl Paths {
         }
         if let Some(only) = self.only.clone() {
             self.list.retain(|p| only.contains(&p.kind));
-            if self.current.is_some_and(|c| !self.list.iter().any(|p| p.remote == c)) {
+            if self
+                .current
+                .is_some_and(|c| !self.list.iter().any(|p| p.remote == c))
+            {
                 self.current = None;
             }
         }

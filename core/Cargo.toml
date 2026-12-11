@@ -30,6 +30,10 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 
 # Adapter descriptions ("Remote NDIS based Internet Sharing Device"): on
 # Windows a phone's cable shows up as just "Ethernet 3" otherwise.
+# Free disk space (statvfs) before receiving.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 ipconfig = { version = "0.3", default-features = false }
 
